@@ -86,6 +86,9 @@ rc=0 但不满足任一条 → `upgrade-failed`。
   2. **`RETIRED` 集合加入包名** —— `discover()` 里的 npm 循环按 `if pkg in RETIRED: continue` 跳过；只删 DB 行不够，因为 npm 包卸载后 `npm ls -g` 已看不到，但包若只是「不想要了」而仍在，就会被重新扫回
   3. `DELETE FROM public.software_watch WHERE name='<pkg>'`（数据库 192.168.2.44:15432/hermes，凭据 `~/.codebuddy/postgres-cli/credentials.json` 的 `hermes` 键）
 - `skip`：忽略。条目还留在清单/报告里，只是不升级 —— 与 `enabled=false`（完全从报告消失）不同。
+- **镜像类服务（custom + restart_kind=docker）接 auto 的前提**：`update_cmd` 带 `{VER}`、`READY_PROBES`、
+  `DOCKER_LIVE_VERSION` 三者齐备（做法见「镜像类服务接 auto 的闭环」），否则一律维持 notify。
+  mcphub 自 2026-11-29 起为 `auto` + `allow_major=false`（用户决定）。
 - `allow_major=false`（npm/brew 默认）：跨大版本只报告不升级。
 - 只有 `latest > installed` 才动，相等或更旧一律视为无更新（防上游删版本导致「降级」）。
 
@@ -306,6 +309,34 @@ docker system df                                            # 前后对比，把
 ```
 
 报告格式：清理前/后/回收三列的小代码块 + 「保留项」列清哪些镜像没动 + 复验结果；`⚠️` 单独标出「caddy 下次会重编译」这类副作用。
+
+## 镜像类服务接 auto 的闭环（mcphub，2026-11-29）
+
+把 `policy=notify` 的镜像类服务改 auto **不能只改 DB 那一行**——没登记探测，重启失败也会记成功。三件套齐了才改：
+
+1. **`update_cmd` 带 `{VER}` 占位**（DB 存 `/…/mcphub_upgrade.sh {VER}`）。`cmd_upgrade` 的 custom 分支原本是
+   `cmd = r["update_cmd"]`，**不代入版本号**；已改为 `.replace("{VER}", lat or "")`。新加自定义脚本先确认这条在。
+2. **`READY_PROBES[name] = (url, (200,), 额外秒)` + `PROBE_PORTS[name]`**：端口起来 ≠ 服务可用。
+   mcphub 判活用 `/health`（与 compose healthcheck 一致）；它的 `/` 和 `/api/*`（含 `/api/version`）**都要 token**，
+   401 / `No token, authorization denied` 是正常的，别拿它们判活，也别当成「token 失效」。
+3. **镜像类服务没有免鉴权版本接口 → 用 `DOCKER_LIVE_VERSION`**（新常量）：值是 shell，`{target}` 占位容器名，在容器内取在跑版本。
+   mcphub：`docker exec {target} node -p "require('/app/package.json').version"`。
+   `live_version(name, target)` 先查这张表，再回落 `LIVE_VERSION` 的 HTTP 接口；check 的假绿修正与 upgrade 的升级后复核都走带 target 的调用，
+   取不到即判失败（不猜）。
+4. **compose 服务升级写成独立脚本**（`scripts/mcphub_upgrade.sh`：改 tag → pull → `docker compose up -d`）。
+   别塞进 DB 的 update_cmd 单行——sed 的 `''`/`\1` 嵌套引号在 SQL + shell + Python 三层里会互相吃掉（实测踩到）。
+   sed 写法用 `s#(^ *image: *repo:).*#\1VER#`，**捕获组不能带尾部空格**，否则会写成 `repo: 1.3.2`（YAML 里被当成 `repo:` + 值）。
+
+改完必跑：`test_software_watch_ready.py`（加了 DOCKER_LIVE_VERSION 断言，共 28 项）→ `upgrade --only=<name> --dry-run`
+看命令展开 → 再 `upgrade --only=<name>` 真机跑一次。
+
+**手工升级 mcphub（1.3.1→1.3.2 实测）**：备份 compose（`.bak.<ts>`）+ 数据卷 `~/docker/volume/mcphub/backup_<ts>/`
+→ 改 tag → `docker compose up -d` → 验 `Up (healthy)` + `/health` 200 + `docker exec mcphub node -p "require('/app/package.json').version"`
+= 新版本 + `docker logs mcphub | grep 'Successfully connected'` 能看到各 MCP server 连上。
+1.1.x 之后**没有免鉴权的 `/api/version`**，版本核对只能走容器内 package.json。
+
+⚠️ **`allow_major` 对非 semver tag 可能误吞升级**：`is_major_bump` 解析失败时行为不确定。版本号不是 X.Y.Z
+（如日期串）的 custom 服务，改 auto 前先单测 `is_major_bump(latest, installed)` 确认是 False。
 
 ## custom 行模式：自建镜像的 docker 服务（caddy 已接入）
 
