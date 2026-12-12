@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "skill_id": "1da0634f-66c8-45c6-9b61-66d1c4fec8e3",
+  "path": "antd",
+  "path_key": "antd",
+  "enabled": true,
+  "tags": [],
+  "source": {
+    "type": "git",
+    "ref": "https://github.com/ant-design/antd-skill",
+    "subpath": "skills\\antd",
+    "branch": null
+  }
+}

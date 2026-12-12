@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "skill_id": "a10ddf12-8720-4a50-b70d-e3c46b3d38d2",
+  "path": "ant-design-skill",
+  "path_key": "ant-design-skill",
+  "enabled": true,
+  "tags": [],
+  "source": {
+    "type": "git",
+    "ref": "https://github.com/AntGroupDesign/Ant-Design-Skill",
+    "subpath": "ant-design-skill",
+    "branch": null
+  }
+}
