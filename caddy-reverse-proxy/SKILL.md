@@ -3,96 +3,86 @@ name: caddy-reverse-proxy
 description: Use when adding/fixing a site on the local Caddy proxy.
 ---
 
-# 本机 Caddy 反代站点维护
+# 本机 Caddy 反代 / 路径分流维护
 
-本机（macOS + Docker Desktop）跑一个 Caddy，用 DNS-01 拿 `*.apple806.cc` 泛域名证书，
-把内网/本机容器服务暴露成 `https://<sub>.apple806.cc:555`。新增一个后端服务 = 改一个
-站点文件 + validate + reload，不重启容器、不申请新证书。
+本机（macOS + Docker Desktop）的 `caddy` 容器是**纯 HTTP 路径分流器**：TLS 由 tailscale funnel 终结，
+Caddy 只监听 `:8443`（+ `:80` 本地跳转），按 `/<前缀>/*` 把请求转给本机各后端容器。
+新增一个后端服务 = 在 `:8443` 块里加一段路由 + validate + reload，不重启容器、不申请证书。
+
+## 当前架构（apple806.cc:555 入口已废弃）
+
+```
+浏览器 → https://miller-mini.tail69f0ce.ts.net/<前缀>   (tailscale funnel 终结 TLS)
+       → tailscale serve → http://127.0.0.1:8443         (本机 Caddy，纯 HTTP 路径分流)
+       → host.docker.internal:<宿主端口> → 各后端容器
+```
+
+- **所有路由都在 `etc/Caddyfile` 的 `:8443` 块里**，一个服务一段
+  `handle_path /<前缀>/* { reverse_proxy ... }` + 一行 `redir /<前缀> /<前缀>/ 308`。
+- `etc/sites/` 现在只剩 `README.md`；旧 `*.apple806.cc` 站点文件在 `etc/sites/.disabled/`
+  与 `etc/sites/*.bak-*` —— **是存档，别当活配置改**。
+- 服务列表首页也是内联的：`:8443` 末尾的 `handle /`（`respond <<HTML`），没有静态文件。
+- Caddy 不再监听 443、不再申请证书（`acme_dns tencentcloud` 那套已移除）。
+- 前端硬编码绝对路径的后端需要额外 `handle` 块（剥前缀后仍打根路径）：hermes-dash 的 `/api/*`；
+  viewdeck 的 `/static/* /login /logout /manage /ui/* /reports/* /health`。加新服务时照抄现有段落。
 
 ## 固定布局
 
 ```
-~/docker/compose/caddy/            # compose + 配置（目录挂载到 /etc/caddy:ro）
-  docker-compose.yml               # 自定义镜像 caddy-dns:local（含 tencentcloud DNS 插件）
-  .env                             # TENCENTCLOUD_SECRET_ID/KEY
-  etc/Caddyfile                    # 全局：acme_dns tencentcloud、admin 2019、协议 h1 h2
-  etc/sites/apple806.cc.caddy      # *.apple806.cc 通配站点，全部子域写这里
-  backups/                         # 改动前备份放这
-~/docker/volume/caddy/{data,config,logs}   # 证书/ACME 账号/访问日志
+~/docker/compose/caddy/
+  docker-compose.yml      # 镜像 caddy-dns:local；./etc 目录挂载到 /etc/caddy:ro
+  etc/Caddyfile           # 唯一活配置：全局块（admin 2019、trusted_proxies、h1 h2）+ :8443 路由 + :80 跳转
+  etc/sites/              # 仅 README.md；.disabled/ 是旧 *.apple806.cc 存档
+  backups/                # 整目录备份
+~/docker/volume/caddy/{data,config,logs}
 ```
 
-HTTP 入口只映射了宿主 `443`（+80 跳转）；公网是家里路由器 `555 → 443`。
-`443` 从公网**不通**，`555` 通。
+## 改路由流程
 
-## 加站点流程
-
-1. **先查现状**（不改任何东西）
+1. **先看现状**（不改东西）
    ```bash
-   docker ps --format '{{.Names}}\t{{.Image}}\t{{.Ports}}\t{{.Networks}}'
-   curl -s http://127.0.0.1:2019/config/ | python3 -m json.tool | head -60
+   docker exec caddy cat /etc/caddy/Caddyfile          # 容器内看到的就是活的（目录挂载）
+   docker ps --format '{{.Names}}\t{{.Status}}\t{{.Ports}}' | grep -E 'caddy|dash|viewdeck|sui'
    ```
-   重点看：后端容器端口绑在 `127.0.0.1:<port>` 还是 `0.0.0.0`，在哪个 docker 网络，
-   caddy 是否已在同一网络（当前只在 `caddy` + `tabby-web_default`）。
-
-2. **在 caddy 容器内实测后端可达性**——决定用哪种上游地址
-   ```bash
-   docker exec caddy getent hosts host.docker.internal          # 应得 192.168.65.254
-   docker exec caddy wget -qO- http://host.docker.internal:8089/health
-   ```
-   返回 200 就直接用 `host.docker.internal:<宿主端口>`，**不要**为了用容器名去改网络。
-
-3. **确认 DNS 记录已存在**（决定能不能拿到流量）
-   ```bash
-   curl -s "https://dns.alidns.com/resolve?name=<sub>.apple806.cc&type=A" \
-     | python3 -c "import json,sys;d=json.load(sys.stdin);print(d.get('Answer'),d.get('Status'))"
-   ```
-   DNSPod 里配的是 `*.apple806.cc` 泛解析时任何子域都能查到；返回空表示没有记录，
-   先让用户去 DNSPod 加 A 记录，加了也没用——证书有了，流量不会来。
-
-4. **备份 + 写站点块**：`cp etc/sites/apple806.cc.caddy backups/apple806.cc.caddy.$(date +%s)`，
-   然后在通配站点里按已有顺序插 `@<name> host ...` / `handle @<name> { reverse_proxy ... }`，
-   保持末尾 `handle { respond "Not Found" 404 }` 兜底块不动。模板见 `templates/site-block.caddyfile`。
-
-5. **校验后热重载**（不要 restart，重启会断连接）
+   容器内配置是权威来源；宿主 `etc/` 里的 `.bak-*` 和 `.disabled/` 会干扰判断，别被带偏。
+2. **备份**：`cd ~/docker/compose/caddy/etc && cp -p Caddyfile Caddyfile.bak-$(date +%Y%m%d-%H%M%S)`。
+3. **改 `:8443` 块对应段落**（新增 = 新 `handle_path` + `redir`），末尾
+   `handle { respond "Not Found" 404 }` 兜底块保持不动。
+4. **validate 再 reload**（不要 restart）：
    ```bash
    docker exec caddy caddy validate --config /etc/caddy/Caddyfile   # 期望 Valid configuration
    docker exec caddy caddy reload   --config /etc/caddy/Caddyfile
    ```
-
-6. **本机验证**（绕开 DNS 与代理，直接打 443 的 SNI）
+   reload 打印 `Caddyfile input is not formatted` 只是格式提醒，不影响生效。
+5. **公网验证**（看状态码**和 content-type**）：
    ```bash
-   curl -s -o /dev/null -w '%{http_code} ssl=%{ssl_verify_result}\n' \
-     --resolve <sub>.apple806.cc:443:127.0.0.1 https://<sub>.apple806.cc/health
-   # 未知子域仍应是 404：
-   curl -s -o /dev/null -w '%{http_code}\n' \
-     --resolve foo.apple806.cc:443:127.0.0.1 https://foo.apple806.cc/
+   curl -sI https://miller-mini.tail69f0ce.ts.net/ | head -6
+   curl -s -o /dev/null -w '%{http_code}\n' https://miller-mini.tail69f0ce.ts.net/<前缀>/
    ```
-
-7. **公网验证**（真实出口 IP，必须 `--noproxy '*'`，端口 555）
-   ```bash
-   curl -s --noproxy '*' -m 15 --resolve <sub>.apple806.cc:555:<公网IP> \
-     https://<sub>.apple806.cc:555/health
-   ```
+   怀疑路由转错层时直连宿主端口对照：`curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:<宿主端口>/`。
+   `/deck/` 返回 303 跳 `/login` 是 `VIEW_MODE=login` 的预期，不是错。
 
 ## 坑
 
-- **本地 dig 不可信**：Clash 等 fake-ip 把域名都解析成 `198.18.0.x`，连不存在的名字也有值。
-  判断方法：随手查一个乱码子域，也能返回 IP 就是假的。查真实记录用阿里 DoH（第 3 步）。
-- **`docker exec caddy wget https://127.0.0.1/` 必然 TLS 握手失败**：容器内 wget 既不做 SNI
-  也不信任泛域名证书，看到 `tlsv1 alert internal error` 不代表配置错。验证一律在宿主用
-  `curl --resolve`，它同时解决了 DNS 和 SNI。
-- **泛域名只匹配一级**：`a.apple806.cc` ✓，`a.b.apple806.cc` ✗（且证书域名也不能跨级）。
-- **上游是 `127.0.0.1:<port>` 的服务**（只绑回环、不想暴露公网）用 `host.docker.internal`，
-  别把端口改成 `0.0.0.0`，也别为加网络而重建 caddy。
+- **`respond <<HTML` 不设 Content-Type 会退化成 `text/plain`**：Caddy 的 heredoc 响应不会嗅探类型，
+  浏览器把首页 HTML 当源码显示。修法是在同一个 `handle` 块里加
+  `header Content-Type "text/html; charset=utf-8"`；用户报「页面显示成源码」先看 `curl -sI` 的 content-type。
+- **先分清哪一层在 404**：Caddy 只管路由；后端根路径本来就是 404（如 sui-server 只有 `/health` 返回 200）
+  不是代理问题，别去改 Caddyfile。
+- **`etc/` 是目录挂载**（macOS 编辑器原子保存会锁死单文件 inode），改完直接 reload 即可，无需 recreate。
 - **config 改动 reload，凭据/镜像改动才 recreate**；`.env` 变更后 `up -d --force-recreate`。
 - **`logging:` 属于 service 层**，写在 compose 顶层报 `additional properties 'logging' not allowed`。
-- **`etc/` 是目录挂载**（macOS 编辑器原子保存会锁死单文件 inode），创建新站点文件后直接
-  reload 即可，无需重启。
-- **后端自己生成的绝对 URL 必须带 `:555`**，否则回调落到公网不通的 443。判断准则：
-  用户浏览器敲的地址是什么，base URL 就是什么。
+- **上游只绑 `127.0.0.1:<port>`** 时用 `host.docker.internal:<宿主端口>`，别改成 `0.0.0.0`，也别为用容器名去重建网络。
+
+## 历史（已废弃，仅在用户要求恢复旧入口时参考）
+
+- 旧链路：`https://<sub>.apple806.cc:555` → 路由器 555→443 → Caddy `:443`（DNS-01 泛域名证书）→ 应用，
+  站点文件在 `etc/sites/.disabled/`。这条入口现在连不上，**别再往报告/文档/回复里写 `:555` 地址**。
+- 旧的「一个子域一个站点文件 + DNSPod 泛解析 + tencentcloud DNS 证书 + 本地 dig / DoH 校验」流程已不适用：
+  新服务只需在 `:8443` 加一段路由，域名就是 `miller-mini.tail69f0ce.ts.net/<前缀>`，不申请证书。
+- 本地 `127.0.0.1:<宿主端口>` 直连仍可用于绕开代理排查（viewdeck `8200`、hermes-dash `8210`、sui `8089`）。
 
 ## 汇报
 
 中文、简洁代码块 + 对齐列表，不要花哨卡片；先说改了哪个文件（附备份路径）、为什么这么写、
-再列验证输出。异常/需用户确认的项用 ⚠️ 单独标出（如公网端口、后端只有 /health 没有页面、
-顺带发现的其他子域 404）。
+再列验证输出。异常/需用户确认的项用 ⚠️ 单独标出（如顺带发现其他前缀 404 是后端自身行为）。
