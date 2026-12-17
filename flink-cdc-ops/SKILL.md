@@ -441,7 +441,7 @@ MODIFY COLUMN（改类型）          1 个                  是 ✗  窗口实�
 
 这种状态下**先修表再谈 checkpoint**，换哪个恢复点都会继续撞。逐列比对源库 `information_schema.columns` 与 Doris `SHOW FULL COLUMNS`，别只比列数——列数相同最容易漏。
 
-想在测试集群里复现 / 量出自己环境的锁窗口：`references/ddl-lock-repro.md`。
+想在测试集群里复现 / 量出自己环境的锁窗口，参见本库 `scripts/` 下的辅助脚本或自行构造探针（原 `references/ddl-lock-repro.md` 已缺失，需重建）。
 
 ### schema 快照被 checkpoint 固化后：保位点与修 schema 不可兼得
 
@@ -855,7 +855,7 @@ slot 不够时即使 checkpoint 修好，也有一半作业排不上（日志表
 
 改 `type:`、换 jar、改路由这类变更要保留 binlog 位点，就得 cancel + 从 checkpoint 重提。**实测：算子名随 `type:` 变化（`Flink CDC Event Sink: doris` → `: doris-tolerant`）不影响恢复**——state 按算子 UID 匹配，不按名字。前提是 `externalized-checkpoint-retention: RETAIN_ON_CANCELLATION` 已开。
 
-完整流程、逐条验证点和踩过的坑见 `references/pipeline-switch.md`。
+完整流程、逐条验证点和踩过的坑（原 `references/pipeline-switch.md` 已缺失，需重建）：要点是 cancel + 从 checkpoint 重提、`RETAIN_ON_CANCELLATION` 必须已开、state 按算子 UID 匹配而非算子名。
 
 ## 批量切换 pipeline 的脚本陷阱
 
@@ -912,6 +912,10 @@ grep -a 'Restoring job <新jid> from Checkpoint' $JM | wc -l   # N 次 = 空转 
 处置：`PATCH /jobs/{J}?mode=cancel` 掉多余那个（连同它刚生成的 checkpoint 目录一起视为垃圾），保留的让它跑满一个 checkpoint 周期（5 分钟）再验收。
 
 **收尾验收的唯一标准：每个作业的 `restored.external_path` 都精确指回各自的原件 jid/chk。** 10 个作业里有一个指回自己的 jid，就说明还在这轮冲突里，不能说「全部恢复完成」。跑满一个 checkpoint 周期后再验收（`counts.completed` 较提交时 +1 以上、`failed=0`），别在提交后 30 秒就看结论。
+
+## 对外对账/应答：证明某组表同步到哪、到什么位置
+
+外部团队问「哪些表在同步 / 能不能给同一时刻快照 / 有没有按小时批次」时用 `references/sync-attestation.md`。要点：先纠正「链路讲不清」的前提（UAT/dev 的同步就是本机 Flink CDC），逐表核实覆盖并**单独标出行数为 0 的表**（源库空 vs 未覆盖要回源库区分），用 checkpoint 的 binlog offset 行证明「同一上游位置」（**按本作业 checkpoint 号域过滤**，别取 TM 日志末几行），Doris 侧查询走 HTTP query 接口（运维机没有 mysql 客户端也能查）。两种「做不到」明确写成 NACK：同刻跨表快照、按小时批次（CDC 无批次语义，要那个形态得 sink 侧独立构造）。
 
 ## 交付形态：SQL 和连接信息一律贴正文
 
