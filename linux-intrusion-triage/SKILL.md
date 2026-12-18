@@ -141,6 +141,7 @@ A fingerprint matching a key you hold locally means the entry is **your own oper
 4. **汇总交给代码**：解析每台 `report.txt` 的 `### SECTION:` 切段，只打印含 ⚠ 的行做横向对比，别用眼睛扫七份报告。
 5. **分层结论**：`已失陷`（有执行回显 / 凭据抓取 / 持久化落地物）> `被探测`（只有上传探测文件、无持久化）> `干净`（无落地物，只有暴露面）。同一批次三种都会同时出现，别因为一台失陷就把整批写成失陷。
 6. **横向必查**：全批次 IP 的常见管理端口外部可达性（§6 的 `nc -G 3 -z -v`），以及同一 IOC 是否出现在多台——同特征多机命中意味着横向移动，攻击窗口要按最早那台算。
+7. **每份报告的 CRITICAL 先自证一遍「不是我自己」再下判定。** 三个固定自指形态：`tee $OUT/report.txt` 进程、`$OUT.log`（内含脚本自己的 IOC 正则 banner）、父进程是 `containerd-shim` 的 `sh -c` 业务启动脚本。逐条判据、以及「收紧 report 目录不排除历次输出会被当成新载荷」的打包口径见 `references/fleet-multi-host.md` §7。收尾删净 `/tmp/ops-triage-<date>*` 自己的产物，否则下一轮 IOC 扫描会把它们原样报成植入。
 
 ## 无法登录目标机时：离线模拟验证
 
