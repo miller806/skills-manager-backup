@@ -13,6 +13,13 @@ ssh -i $KEY -o IdentitiesOnly=yes -o StrictHostKeyChecking=no \
 
 冒烟失败的机器单独记录，不要混进「干净」里。
 
+**整队都是密码认证（CMDB 里 `auth_method=password`，无 key）时**，冒烟阶段的 `Permission denied` 极可能是
+CMDB 密码列存的是**未解析的字面量 `{{SECRET_xxx}}`**，而不是机器/口令本身有问题 ——
+这种失败是**整签发整齐齐全灭**的形态。先把这一条排掉再逐台排查，做法见 `ssh-ops-mcp` 技能里
+「CMDB 密码列存的是字面量占位符」一节（`.pw/` 桥接：shell 逐字写 600 文件、Python 从文件读）。
+另：批量并发跑时个别台会 `Permission denied, please try again.`，**串行重试即恢复**属于认证限流，
+不是口令错，不要把这台写成「连不上」而漏出排查范围。
+
 ## 1. 轻量 IOC 扫描（几分钟，先出方向）
 
 写成 `iocscan.sh` 上传执行，一次覆盖：IOC 进程名（`notice*`/`gluesource`/`kdevtmpfsi`/`xmrig`/`kinsing`/`/tmp/[a-z0-9]{6,}`）、`/tmp`·`/var/tmp`·`/dev/shm`·`/opt`·`/web`·`/root`·`/usr/local/bin` 的可疑文件名、`/etc/cron.d` 与 `crontab -l`、`ss -tlnp` 非本地监听、`ss -tnp state established` 对端聚合、已知 C2 IP 直匹配、`/etc/passwd` UID 0 与关键文件 mtime。
