@@ -591,6 +591,25 @@ REST 不可达         → JM 挂了
 Hermes 侧用 `--no-agent` + `--script`（脚本须放 `<profile>/scripts/` 下，`--script` 只吃相对文件名），
 正常时 stdout 为空即静默。
 
+**多集群统一告警：一个脚本 + 一个 cron job 管 N 台，别每台建一个 job。**
+脚本顶部维护一张清单，逐行循环；**状态文件必须按 host 分文件**（`flink_alert_<alias>.state`），
+否则两台共用一个 state 会互相覆盖、去重失效：
+
+```bash
+HOSTS=(
+  "<别名>|<IP>|<期望作业数>|<备注>"
+  "prod-102.3|13.212.102.3|8|新 Flink"
+  "prod-54.254.160|54.254.160.121|8|老 Flink"
+)
+```
+
+告警文本里**必须带机器别名 + IP 两个标识**（多台共用一个 webhook 时，只有 IP 看不出是哪套集群）。
+新增一台集群 = 往 `HOSTS` 加一行，**不要复制脚本、不要新建 cron job**。
+
+⚠️ **`EXPECTED_JOBS` 要按各集群实际在跑的作业数填**，不是全填同一个数。
+作业被有意取消过（`jobs-cancelled` > 0）的集群，期望值要相应下调，否则会常态误告警——
+拿不准就先问用户「这台实际应该跑几个作业」，别自己猜一个整数填进去。
+
 ## `jobmanager.sh stop` / `taskmanager.sh stop` 不杀进程（pid 文件过期）
 
 **症状**：`./bin/jobmanager.sh stop` 打印 `No standalonesession daemon (pid: NNN) is running anymore`，
