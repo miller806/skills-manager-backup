@@ -588,8 +588,42 @@ REST 不可达         → JM 挂了
 接告警通道时注意：**必须去重**（状态文件存上次状态，同一故障只通知一次、恢复时补发一条恢复通知），
 否则每轮探针都刷屏；**首次安装建基线时不要发通知**。Lark 自定义机器人 webhook 最省事：
 `POST /open-apis/bot/v2/hook/<token>`，body `{"msg_type":"text","content":{"text":"..."}}`，成功返回 `"code":0`。
-Hermes 侧用 `--no-agent` + `--script`（脚本须放 `<profile>/scripts/` 下，`--script` 只吃相对文件名），
-正常时 stdout 为空即静默。
+
+### ⚠️ 告警必须建在**服务器本地**，不要从运维机 SSH 进去拉
+
+**这是安全基线的硬要求，不是偏好**：正常态下服务器就该关闭 SSH 访问。任何「运维机定时 SSH 进去
+跑探针」的方案都等于变相要求 22 端口常开，与基线冲突；而且 SSH 链路本身会抖动（实测目标机 banner
+exchange 偶发超时 / 连接被 close），把网络问题混进业务告警。
+
+正确形态是**服务器主动 push**：
+
+```
+错: 运维机 ──SSH 拉──> 服务器      要求 22 常开、链路抖动即告警失效
+对: 服务器 ──push──> Lark webhook  不依赖外部连入，22 可随时关
+```
+
+服务器侧要检查的前置条件只有一条：**目标机能不能出网访问 webhook 域名**（AWS 机通常可以，
+先 `curl` 实测一次拿到 `code:0`）；探针用的 `python3/flock/md5sum/curl` 一般都齐。
+
+部署三件套（都在目标机，root crontab 调，`*/5 * * * *`）：
+
+```
+/opt/native/scripts/flink_health.sh       探针：只输出状态行 + 退出码，不含告警逻辑
+/opt/native/scripts/flink_alert.sh        告警：调探针 → 去重 → push webhook
+/opt/native/scripts/flink_alert_cron.sh   wrapper：注入 FLINK_CLUSTER_NAME / EXPECTED_JOBS
+```
+
+实现要点：状态文件放 `/var/lib/flink-alert/state`、日志 `/var/log/flink_alert.log`（两者都需 sudo 写，
+所以装 root crontab）；带 `flock -n` 防 cron 重叠重入；去重按「ALERT 明细的 md5」比较，故障内容变了
+要重新告警（不能只比 OK/ALERT）；装完**等一个真实 cron 周期**再验收，不要手工跑完就算数。
+
+**告警正文只写事实**（哪台集群 / 什么故障 / 时间），**不要把排查命令写进去**——
+那类 `ssh ...` / `curl ...` 是给运维工具自己用的，写进通知反而让收件人以为要他去操作，
+并淹没「哪台、出什么事」这两条关键信息。诊断由运维工具/agent 接手。
+
+⚠️ **同一台机只能有一套告警**：改成服务器侧 push 后，**必须删掉运维机上的拉取式 job**
+（`hermes cron delete <id>`）并清掉它的脚本/状态文件，否则两套并存会重复告警、且拉取那套会
+误报 SSH 故障。
 
 **多集群统一告警：一个脚本 + 一个 cron job 管 N 台，别每台建一个 job。**
 脚本顶部维护一张清单，逐行循环；**状态文件必须按 host 分文件**（`flink_alert_<alias>.state`），
