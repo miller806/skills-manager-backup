@@ -502,6 +502,95 @@ ss -tni | 按裸 IP 过滤，比对两次采样的 bytes_received 增量
 
 **同源副作用**：孤儿线程持有实例引用 → 作业 ClassLoader 无法回收 → 之后才触发类加载 → `NoClassDefFoundError: ErrorPacket / ColumnUtils`。这是**结果不是原因**，先用 `unzip -t` 排除 jar 损坏即可。
 
+## TM 进程消失 → 全员 RESTARTING（单点 TM，集群级失能）
+
+**先跟「checkpoint 全线失败」区分开**：那个是 S3/AK 问题、作业在恢复循环；这个是 **TM 进程根本没了**，集群没有任何 slot。
+
+判据只有一条硬标准：
+
+```
+GET /overview   taskmanagers: 0 且 slots-total: 0   ← 铁证
+                jobs-running: N（假象！作业在 fixed-delay 空转重试）
+```
+
+机理：TM 消失 → `Registered TMs = 0` → 每个算子的 slot 请求抛 `NoResourceAvailableException:
+Could not acquire the minimum required resources` → 算子 SCHEDULED→FAILED → 重启策略每 10s 再试再失败。
+单机 Standalone 下 `taskmanager.host: localhost` 把全部 slot 压在一个进程里，**它一没，集群整体失能，不需要作业各自出错**。
+
+确认 TM 何时/为何退出：
+
+```bash
+ls -la --time-style=+%F_%T $FLINK_HOME/log/flink-*-taskexecutor-*.log   # mtime = 退出时刻
+tail -20 <该文件>   # "The TaskExecutor is shutting down" = 进程被主动关闭(SIGTERM/shutdown hook)，不是 OOM
+free -g; dmesg -T | grep -i oom; df -h /   # 排除资源因素
+```
+
+恢复（最小风险，不动已在跑的 JM）：
+
+```bash
+cd $FLINK_HOME && export JAVA_HOME=<jdk 路径> && ./bin/taskmanager.sh start
+# 作业从 checkpoint 自动恢复，验收看 TM 日志出现 sink 的 stream load success
+```
+
+**根因往往是「没有自愈机制」，不是 TM 本身**：手工 `start-cluster.sh` 起的集群无 systemd/crontab，TM 挂了不会回来，能躺几天没人发现。
+
+### 加固：把集群交给 systemd（根治「死了没人拉」）
+
+三个必须知道的坑：
+
+**坑 1：`start-cluster.sh` / `jobmanager.sh stop` 不幂等、且只信 pid 文件**
+pid 文件默认在 `/tmp`（`bin/config.sh` 的 `DEFAULT_ENV_PID_DIR`），而 `stop-cluster.sh` 去 log 目录找
+→ 永远报 `No standalonesession daemon to stop` → **老 JM 停不掉**；`start-cluster.sh` 再起新 JM 抢 8081 失败静默退出。反复调用会出现**双份 JM/TM**，作业因双注册抖动（CANCELLING/RESTARTING）。
+
+修：在 `conf/config.yaml` 的 `env:` 下把 pid 目录钉到 log 目录，与脚本预期一致，再跑 YAML 解析校验：
+```yaml
+env:
+  pid:
+    dir: /opt/native/flink-1.20.3/log
+  java:
+    opts: ...
+```
+
+**坑 2：`start-cluster.sh` 会拉起 systemd 目录外的野进程**
+改用**幂等 wrapper** 代替它：逐个组件 `pgrep` 判断，已运行则跳过；按 ZK→JM→TM→HS 顺序启动并**等端口就绪**（JM 依赖 ZK，ZKH 未起 JM 就崩）。
+⚠️ **ZK 必须带 peerId**：`./bin/zookeeper.sh start <id>`，id 取 `conf/zoo.cfg` 里 `server.<id>` 的第一个（漏了它 ZK 起不来，连带 JM 起不来）。
+
+**坑 3：`Type=forking` 会重复进入** ⇒ 用 `Type=oneshot` + `RemainAfterExit=yes`。
+
+```ini
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+User=<app-user>
+Environment=JAVA_HOME=/usr/lib/jvm/java-21-openjdk-amd64
+WorkingDirectory=/opt/native/flink-1.20.3
+ExecStart=/opt/native/flink-1.20.3/bin/cluster-guard.sh        # 幂等启动
+ExecStop=/opt/native/flink-1.20.3/bin/cluster-guard-stop.sh    # 优雅停 + 兜底 pgrep/kill
+Restart=on-failure
+RestartSec=30
+KillMode=control-group
+SendSIGKILL=yes
+```
+
+**验收（唯一标准）**：`systemctl status` 的 CGroup 段要列出**全部四个组件**（ZK/JM/TM/HS），各组件 `pgrep -fc` = 1。
+只把 TM 放进 cgroup、JM/ZK/HS 还是野进程 = 半托管，重启后照样起不来。
+
+### 告警：巡检必须看业务指标，不能只看「机器活着」
+
+探针判据（这是能在 3 天内发现问题的唯一手段）：
+
+```
+REST 不可达         → JM 挂了
+ taskmanagers == 0  → 无 slot，所有作业会卡死（最该告警的一条）
+ jobs-running < N   → 作业数不齐
+```
+
+接告警通道时注意：**必须去重**（状态文件存上次状态，同一故障只通知一次、恢复时补发一条恢复通知），
+否则每轮探针都刷屏；**首次安装建基线时不要发通知**。Lark 自定义机器人 webhook 最省事：
+`POST /open-apis/bot/v2/hook/<token>`，body `{"msg_type":"text","content":{"text":"..."}}`，成功返回 `"code":0`。
+Hermes 侧用 `--no-agent` + `--script`（脚本须放 `<profile>/scripts/` 下，`--script` 只吃相对文件名），
+正常时 stdout 为空即静默。
+
 ## `jobmanager.sh stop` / `taskmanager.sh stop` 不杀进程（pid 文件过期）
 
 **症状**：`./bin/jobmanager.sh stop` 打印 `No standalonesession daemon (pid: NNN) is running anymore`，
