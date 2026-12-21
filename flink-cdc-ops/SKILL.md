@@ -284,6 +284,32 @@ CREATE TABLE `ods_x`.`<t>_bak_<date>` AS SELECT * FROM `ods_x`.`<t>`;   -- 备�
 重点看「源 `is_nullable=NO` 且 `column_default IS NULL`，目标端却是 `NULL`」的列——这类列一旦被 ALTER 就会撞。
 （这套环境的通用模式是 Doris 侧一律建成可空，所以几乎所有非空列都是潜在雷。）
 
+### DROP TABLE 撞「目标端表不存在」：另一种全局 failJob 源
+
+与上面 ALTER 撞 `errCode=7` 同源但**走另一个代码路径**，判据是栈里出现
+`DorisSchemaChangeManager.dropTable(DorisSchemaChangeManager.java:NN)`：
+
+```
+SchemaEvolveException: DorisSchemaChangeException: Failed to schemaChange, response:
+  {"msg":"Error","code":1,"data":"Failed to execute sql: java.sql.SQLSyntaxErrorException:
+    errCode = 2, detailMessage = Unknown table '<t>' in <db>","count":0}
+  at ...DorisSchemaChangeManager.dropTable(...)
+```
+
+**触发条件**：源库（或已积压在 checkpoint 里的 binlog）有一条 `DROP TABLE`，而目标端**从来没有这张表**
+（新建源表后立刻删、或目标端被人工清理过）。Doris 的 DROP 遇到不存在的表就是硬报错，容错 jar 不覆盖 DROP。
+
+**为什么它比 ALTER 那种更致命**：同一个 `DROP` 事件每轮重启都会被重放 → 无限 failJob →
+SchemaRegistry 堆耗尽 → **把共享 TaskManager 一起打死**（见上文「TM 反复被某个作业杀掉」）。
+
+**三种处置，按代价排序**（交用户选，别自作主张）：
+```
+① 在目标端建一张空表（能让 DROP 执行成功）      最省事，但属迁就
+② 停掉/绕过该作业，等源侧那条 DROP 过去           最快止血，适合先保集群
+③ 改 schema.change.behavior / 容忍策略           见下文 behavior 一节，注意 DROP 需 lenient 才被丢弃
+```
+**止血优先**：只要该作业还在重启循环里，整台集群随时再挂一次。
+
 ### 容错 jar 覆盖矩阵（更新）
 
 ```
@@ -525,14 +551,41 @@ tail -20 <该文件>   # "The TaskExecutor is shutting down" = 进程被主动�
 free -g; dmesg -T | grep -i oom; df -h /   # 排除资源因素
 ```
 
-恢复（最小风险，不动已在跑的 JM）：
+### ⚠️ TM 反复被「某个作业」杀掉：重启只是续命，必须同时止血
+
+**TM 日志尾部是 `TimeoutException: Waiting for TaskManager shutting down timed out after 10000 ms` 跟着 `Terminating TaskManagerRunner with exit code 1`，不要按「没有自愈机制」收尾。**
+那是 TM 在内存/线程压力下**关不干净被强制收场**，根因在别处（见下），`taskmanager.sh start` 之后几分钟会再死一次。
+
+```
+JM 日志 grep 真正的第一个 ERROR（不是 TM 那两条关停噪音）：
+  grep -a 'SchemaRegistry' $JM | tail
+  grep -a 'OutOfMemoryError' $JM | tail          ← SchemaRegistry 里 "Java heap space"
+```
+
+实测链条：某个作业重放一条**目标端表不存在的 DROP** → `DorisSchemaChangeException: Unknown table '<t>' in <db>`
+→ `SchemaCoordinator.failJob()` → 作业每轮重启重放同一事件 → `SchemaRegistry` 堆累积耗尽
+→ `OutOfMemoryError: Java heap space` → TM 关停超时 → exit 1 → 全集群 RESTARTING。
+**单 TM 承载全部作业时（本环境常态），一个作业的 schema 异常就能反复打挂整台集群。**
+
+判据：TM 死了但 `free -g` 有余量、`dmesg` 无 OOM kill → **不是机器内存问题，是 JVM 内某个作业的堆累积**，
+去 JM 日志找 `SchemaRegistry` / `OutOfMemoryError`，不要加机器内存。
+
+恢复顺序（**先止血再重启**，否则只是续命）：
+1. 定位并**停掉/修好**那个反复触发 schema 异常的作业（cancel 掉是安全的，它本来也没在前进）；
+2. 再 `taskmanager.sh start`；
+3. 验收 `GET /overview` 的 `taskmanagers:1` + 各作业 `tasks.failed` 不再增长。
+
+⚠️ **不要「先重启 TM 再慢慢看」**：那个作业会继续在无 TM 期间攒重试，TM 一回来立刻再撞一次同一事件。
+
+恢复（**仅适用于「一次性挂掉、没有作业在反复打它」的情形**，最小风险，不动已在跑的 JM）：
 
 ```bash
 cd $FLINK_HOME && export JAVA_HOME=<jdk 路径> && ./bin/taskmanager.sh start
 # 作业从 checkpoint 自动恢复，验收看 TM 日志出现 sink 的 stream load success
 ```
 
-**根因往往是「没有自愈机制」，不是 TM 本身**：手工 `start-cluster.sh` 起的集群无 systemd/crontab，TM 挂了不会回来，能躺几天没人发现。
+**其余情形下根因往往是「没有自愈机制」，不是 TM 本身**：手工 `start-cluster.sh` 起的集群无 systemd/crontab，TM 挂了不会回来，能躺几天没人发现。
+**但先排除上一节那种「被作业反复打死」——那种加了自愈也只会反复重启、永远恢复不了。**
 
 ### 加固：把集群交给 systemd（根治「死了没人拉」）
 
