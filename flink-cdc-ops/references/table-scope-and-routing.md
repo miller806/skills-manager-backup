@@ -36,7 +36,41 @@ IllegalArgumentException: No matched tables found. Please verify:
 
 看到这条 `No matched tables found` 先查 `tables` 行的**字节级反斜杠个数**（`python3 -c "print([ord(c) for c in line])"`，92 = `\`），别去查权限或库名。
 
-## 1. `tables` 正则：别用 python `re` 静态推断，要读日志里的解析结果
+## 5.3 往某个环境的 yml 里批量加表（用户给「源表 → 目标表」对照清单）
+
+常见需求：用户贴一串映射，让你改 `/opt/native/flink-cdc-<ver>-1.20/yml/<env>/` 下的配置。
+
+**改前先读 yml 的结构再动手**：确认它是「全库通配」还是「逐表列举」。若是通配 `(\.*).(\.*)`，用户列的表**本来就已被覆盖**——
+先查这些表在目标端存不存在、有没有数据，再告诉用户“不用改配置，是同步自身的问题”，而不是往里塞重复表名。
+
+若确为逐表列举，固定改三处（**漏任一处都是静默失效**）：
+
+```yaml
+source:
+  tables: <库>.<表1>,<库>.<表21>,...        # ① 源表清单（逗号分隔，不加空格）
+route:
+  - source-table: (<库>).(<表1>)
+    sink-table: ods_<env>.$1_$2              # ② 路由：两条规则即可，不必一表一写
+  - source-table: (<库>).(<表2>)
+    sink-table: ods_<env>.easynode_$2        # 目标名与源表名不同名时必须显式写死
+pipeline:
+  parallelism: 1                             # ③ 新增表会从头快照，改动期间别调并行
+```
+
+**用户给的「源表 → 目标表」名字不一致的地方（如某表前缀被剥掉/限长）必须照抄用户的目标名**，
+不要自己按 `$1_$2` 推导——推导出的名字与既有目标表不一致时，CDC 会另建一张新表，数据看起来“同步了”但落错表。
+
+改完固定三步验收，不要只看“文件改了”：
+
+```bash
+python3 -c "import yaml;d=yaml.safe_load(open('<yml>'));print(d['source']['tables'][:200]);print(d['route'])"   # YAML 能解析 + 结构对
+./bin/flink-cdc.sh <yml>                                                                                      # 真提交，不下发不算数
+grep -a 'Final standard RegExp table capture list' $TM | tail -1                                                # 运行时确实收下了这批表
+```
+
+参考同目录已有的同类 yml（`<env>` 下其他 `*.yml`）对齐段名与缩进，不要凭记忆写段名。
+
+## 2. `tables` 正则：不要用 python `re` 静态推断，要读日志里的解析结果
 
 用 `re.fullmatch` 拿 yml 原文去匹表名会得到「只能匹配 `ubs_a.b` 这种单字符库名」的错误结论——因为漏了第 0 节的点号替换。**正确姿势是读日志里那行解析结果**：
 

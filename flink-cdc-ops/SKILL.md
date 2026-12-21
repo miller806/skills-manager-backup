@@ -328,6 +328,20 @@ grep -a -A2 'CreateTableEvent{tableId=<库>.<表>' $JM | head -20
 
 **顺序：先补表 → 再看 TM**。若 TM 已被这条 DROP 打挂（`/overview` `taskmanagers:0`），补完表**必须再 `taskmanager.sh start`** —— 补表本身不会让已死的 TM 复活。
 
+**取源库/Doris 密码不要内联到本地命令行**：用 `awk` 在远端从 yml 里现读（`{{SECRET_xxx}}` 占位符在远端才是真值），本地命令串里只出现变量名：
+
+```bash
+PW=$(awk '/^sink:/{f=1} f&&/^ *password:/{sub(/^ *password: */,"");print;exit}' <yml>)
+# source 段同理换 /^source:/
+```
+
+### ⚠️ 数目标端表行数：缺表会让整条 `UNION ALL` 一起失败
+
+要一次性核对「这 N 张目标表各有多少行」时，**别写成一条 `SELECT ... UNION ALL SELECT ...`** ——
+只要其中任意一张不存在，整条语句回 `{"msg":"Error"}`、一张数字都拿不到，看起来像「查询接口坏了」。
+**逐表各发一条 `SELECT COUNT(*)`，各自容忍失败**（单条失败就标 `MISSING/ERR` 继续下一张）。
+判据输出形态：`表名 + 行数` / `表名 + MISSING/ERR`，一眼看出哪几张还没建。
+
 验收：`SHOW TABLES FROM <db> LIKE '<表>'` 有值；再次检查 TM 日志新时段内**不再出现** `DorisSchemaChangeManager.dropTable` / `Unknown table` / `SchemaRegistry` OOM（grep 时间戳前缀过滤，别被旧的命中骗）。
 
 ### 容错 jar 覆盖矩阵（更新）
@@ -894,6 +908,24 @@ GET /jobmanager/config      # 返回 [{key,value}] 数组，按 restart / uncaug
 
 ## 判断全量跑完没有：三个标志行
 
+**`parallelism: 1` 时快照是逐表串行推进的，目标端表会「陆续出现」而不是一次性全建。** 所以看到
+「N 张目标表里只建了几张、其余要么不存在要么 0 行」**先别当故障**——那是当前仍在搬某张大表、
+后面的表还没轮到。判据：
+
+```bash
+TM=$(ls -t $L/flink-root-taskexecutor-*.log | head -1)
+# “当前在搬哪张表” = 已 START 未 FINISH 的差集（比猜日志关键词可靠，换版本也不怕）
+grep -ao "Exporting data from split '[^']*'"    $TM | sed "s/.*'\\(.*\\)'/\\1/" | sort -u > /tmp/a
+# 已完成的：
+grep -ao "Finished exporting.*for split '[^']*'" $TM | sed "s/.*'\\(.*\\)'/\\1/" | sort -u > /tmp/b
+comm -23 /tmp/a /tmp/b          # 差集 = 当前正在搬的 split/表
+```
+**别去 grep 某个固定的「正在快照」关键词** —— 不同 CDC 版本打印的措辞不同，写死会得到空结果、又误判成「没在跑」。用上面的差集法，它依赖的两个行是快照流程的固定输出。
+
+「只建了 X 张、其中几张 0 行」+ 上面 grep 还在滚动 = 正常进度（尤其首张是大表时，可能几十分钟不动）。
+要回答用户「服务起来没有」，正确口径是「作业 RUNNING、当前正在快照 <表名>、已完成 <n> 张」，
+而不是「缺 N 张表 = 失败」。
+
 不要用「剩余表数」倒推。快照真正结束的唯一信号是 binlog split 被加入 reader：
 
 ```
@@ -1143,7 +1175,13 @@ SQL 交付的固定形态：库前缀 + 每条语句独立 + 末尾附自检查�
 
 ## 传输脚本的坑
 
-远端起进程的命令含反引号/`$`/嵌套引号时，`bash -c` 极易 `unexpected EOF`。统一走 base64：`echo <b64> | base64 -d > /tmp/x.py && python3 /tmp/x.py`
+**给 `ssh_exec.py`（或任何 `ssh "...cmd..."` 包装）传含引号的命令时，不要在命令行里嵌套 `python3 -c "..."`。**
+多层引号嵌套会直接报 `SyntaxError: unexpected character after line continuation character`（或 `bash: unexpected EOF`），
+而这是本地 shell 解析问题、不是远端故障。**固定做法：本地 `write_file` 写一个 `.sh`，再用 `bash -s` 从 stdin 喂进去**
+（`ssh_exec.py <host> 'bash -s' < script.sh`），脚本内的 python 用 heredoc（`python3 - <<'PY' ... PY`）写，
+引号就不需要转义了。乱转义一轮不如直接写文件。
+
+远端起进程的命令含反引号/`$`/嵌套引号时，`bash -c` 极易 `unexpected EOF`。换成写脚本文件再执行，别在命令行里拼。
 
 **脚本里内联过 S3 AK / 库密码的，用完必须删。** checkpoint 相关的探查脚本几乎都带 `aws_access_key_id=...` 明文，留在 `/tmp` 就是二次泄露。收尾固定做一次，并回扫确认：
 
