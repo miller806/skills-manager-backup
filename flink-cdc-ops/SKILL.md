@@ -284,6 +284,61 @@ CREATE TABLE `ods_x`.`<t>_bak_<date>` AS SELECT * FROM `ods_x`.`<t>`;   -- 备�
 重点看「源 `is_nullable=NO` 且 `column_default IS NULL`，目标端却是 `NULL`」的列——这类列一旦被 ALTER 就会撞。
 （这套环境的通用模式是 Doris 侧一律建成可空，所以几乎所有非空列都是潜在雷。）
 
+### PG 源特有的第三类 `SchemaEvolveException`：Doris 建表 SQL 语法错（列的 DEFAULT 被原样搬过去）
+
+**PG 源的列 DEFAULT 会被 CDC 原样拼进 Doris 建表 DDL，Doris 解析不了 → 整作业全局 failJob。**
+这是 `evolve` 模式下**独立于「表不存在 / ALTER / DROP」的第三种** schema 故障，MySQL 源基本不会遇到，
+因为 MySQL 列默认值多是字面量，而 PG 有 `::json` / `nextval(...)` 这类**表达式默认值**。
+
+实测报错原文：
+
+```
+SchemaEvolveException{applyingEvent=CreateTableEvent{tableId=public.transaction_biz, ...}}
+cause='DorisSchemaChangeException: Failed to schemaChange, response:
+  {"msg":"Error","code":1,"data":"Failed to execute sql: java.sql.SQLException:
+   errCode = 2, detailMessage = mismatched input '[' expecting {')', ','} (line 1, pos 534)"}}'
+```
+
+**判据：`detailMessage` 是 `mismatched input '<符号>'` 而不是 `table not found` / `Unknown table` / `Nothing is changed`。**
+（同族还有 `nextval('...'::regclass)` 这种主键序列默认值，报的可能是别的解析错位。）
+
+**定位方法**：从 JM 日志把 CDC 收到的列定义原文抠出来，直接看默认值长什么样：
+
+```bash
+grep -a '<表名>' $JM | grep -aE 'columns=' | head -2 | cut -c1-400
+# 典型形态（PG 源）：
+#   `id` BIGINT NOT NULL 'nextval('transaction_biz_id_seq'::regclass)'
+#   `from_access_list` STRING ''[{}]'::json'
+#        ^^ 这个 '[' 就是 Doris 报的 pos 534
+```
+
+**两种修法，按代价排序**（交用户选）：
+
+```
+A 改源库：DROP DEFAULT                          最快，5 分钟可验，不动 jar
+   ALTER TABLE <模式>.<表> ALTER COLUMN <列> DROP DEFAULT;
+   （改完不带 -s 重提，让 CreateTableEvent 重新下发）
+B 改容错 jar：DorisMetadataApplier.getDefaultValueExpression()  根治，需源码+重编译
+   该 jar 只对 TIMESTAMP 类型调了 #convertInvalidTimestampDefaultValue，
+   其余类型把 PG 的默认值表达式原样拼进 DDL —— 应改成「非 timestamp 一律不下发 DEFAULT 子句」
+```
+
+⚠️ **Doris 表由 CDC 写入，本就不需要列默认值**，所以方案 B 里「一律不输出 DEFAULT」是安全的正解，不是权宜。
+
+**先看是哪个 jar 干的**：栈里出现 `io.cregis.cdc.*` 就说明是自研容错 jar（`flink-cdc-doris-tolerant.jar`），
+`DorisMetadataApplier` / `DorisSchemaUtils` 在里面，**「能不能在 jar 里解决」这类问题的答案就在这几个类**：
+
+```bash
+python3 - <<'PY'
+import zipfile,re
+z=zipfile.ZipFile('/opt/native/flink-cdc-<ver>-1.20/lib/flink-cdc-doris-tolerant.jar')
+for n in sorted(x for x in z.namelist() if x.endswith('.class') and 'cregis' in x): print(n)
+PY
+```
+
+⚠️ **一个 pipeline 里只有一张表撞这个错时，别怀疑是整个库/整套配置坏了** —— 按 `tableId=` grep 出全部命中，逐个对比列定义，
+通常就一两张表带表达式默认值，其余表照常。
+
 ### DROP TABLE 撞「目标端表不存在」：另一种全局 failJob 源
 
 与上面 ALTER 撞 `errCode=7` 同源但**走另一个代码路径**，判据是栈里出现
@@ -669,6 +724,58 @@ select slot_name, active, wal_status, pg_size_pretty(pg_wal_lsn_diff(pg_current_
 | 退不出被强杀 | `Task did not exit gracefully within 180+ seconds` + `TimeoutException ... 10000 ms` | 某个 task 卡在关闭，源端断连最常见 |
 
 两者处置不同，别把「TM 自杀」一律当成 OOM 去加内存。
+
+### ⚠️ slot 超售：`NoResourceAvailableException` 的算术与加槽做法
+
+**症状**：作业（尤其新重提的那个）反复 RESTARTING / 抢不到资源，异常为
+`NoResourceAvailableException: Could not acquire the minimum required resources`；
+其余作业全 RUNNING、TM 也活着、`jobs-failed: 0`。
+
+**先算清楚，不要凭感觉加槽。** 关键认知：**一条 CDC pipeline 占 3 个 slot，不是 1 个** ——
+CDC 的 pipeline 拓扑是三算子（Source / SchemaOperator / Sink），每个占 1 个 slot。
+`/jobs/overview` 里那个 `tasks.total: 3` 不是「并行度 3」，**降 `parallelism: 1` 也降不下去**。
+
+```
+需求 = Σ 各 job 的 tasks.total（或 N 条 pipeline × 3）
+供给 = GET /overview 的 slots-total
+需求 > 供给 = 超售 → 后提交的作业永远排不上，表现就是反复 NoResourceAvailableException
+```
+
+实测形态：11 条 pipeline 都已 `parallelism: 1`，但 11×3 = 33 slot 需求 vs 13 供给 ——
+**这才是「明明并行度都调成 1 了还抢不到 slot」的原因**，跟 yml 无关，所以别再回去翻 yml 降并行。
+
+**根治三条**：加 slot（最快）/ 合并pipeline / 减作业数。加 slot 的前提是**机器内存有余量**（先 `free -g` 看：
+实测 31G 只用 12G，加槽无风险；每槽的 managed 片段 = `taskmanager.memory.managed.size` ÷ 槽数，加槽后每槽变小）。
+
+改 `numberOfTaskSlots` 的两个坑：
+
+```bash
+# ① 先备份（沿 config.yaml.bak_<改名要点> 命名）
+for d in tm-dev tm-fat tm-uat; do cp -a $FH/conf/$d/config.yaml $FH/conf/$d/config.yaml.bak_slots8_$(date +%Y%m%d-%H%M); done
+# ② 按行号改，不要写正则；改完回读确认
+#    grep -n 'numberOfTaskSlots' $FH/conf/tm-*/config.yaml   先拿行号
+sed -i "<行号>s/.*/  numberOfTaskSlots: 8/" $FH/conf/tm-dev/config.yaml
+sed -n "<行号>p" $FH/conf/tm-dev/config.yaml        # 必须回读
+```
+
+- ⚠️ **不要用 `sed 's/numberOfTaskSlots:.*/.../'` 带上下文的正则一次改多个文件** —— 各份 conf 行号不同、缩进也可能差一格，
+  正则静默不改或改错。逐份按行号改 + 回读是唯一可靠做法。
+- ⚠️ **重启必须一次一个 TM，不要串行 `restart` 三个** —— `ssh_exec` 单命令上限 90-120s，
+  三个 restart + sleep 必超时（`TimeoutExpired`）。逐个重启，每个之间确认 `systemctl is-active`。
+- ⚠️ **重启期间会瞬现 `taskmanagers` 数下降 + 多个 job RESTARTING**，这是 TM 重新注册的过渡态，
+  **约 2 分钟自愈**，不是新故障；不要在过渡期下结论、不要补操作。把 `NRestarts` 也一起看：如果重启计数不涨，说明是作业侧在重排，不是 TM 在崩。
+
+验收（三条一起看）：
+
+```
+GET /overview      slots-total = 各份 numberOfTaskSlots 之和（如 8×3=24）
+                   且 > Σ 各 job 的 tasks.total
+GET /jobs/overview 全部 RUNNING，0 failed
+tm-* systemd        active，NRestarts 不增长
+```
+
+⚠️ **加槽后进度回退不等于失败**：`counts.restored` 增长、快照 split 进度往后退，是作业从**较早的 checkpoint** 恢复的正常现象；
+真正要判的是「新时段有没有新的 failJob / Stream closed」（grep 时间戳前缀过滤，别被旧命中骗）。
 
 ### ⚠️ 加固：拆成多个独立 TaskManager 进程（止血单点 TM）
 

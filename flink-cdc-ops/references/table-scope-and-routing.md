@@ -141,6 +141,40 @@ python3 -c "import yaml;d=yaml.safe_load(open('<yml>'));print(d.get('route'))"
 
 输出 `None` 或 `[{'source-table': ...}]` 缺 `sink-table` 就是错的。
 
+## 0.1 PG 源：`tableId` 是「库.模式.表」三段，route 必须带库名前缀
+
+上面第 0 节的点号语义是 **MySQL** 源的（两段：库.表）。**PostgreSQL 源多一层 schema，`tableId` 是 `库.模式.表` 三段**，
+所以 route 的通配写法也不同：
+
+```yaml
+# PG 源（如 easynode 库）—— 正确：带上库名前缀
+route:
+  - source-table: easynode.public.\.*        # 匹配 <库>.public.<表>
+    sink-table: ods_fat.easynode_$2           # $1=库 $2=模式 $3=表，按 Capture 顺序取
+
+# ✗ 错：只写 public.\.* —— 少库名前缀
+#   后果：所有表被映射到同一张目标表（实测全指向 public.coin），
+#   SchemaCoordinator 随后 startSchemaChangesEvolve 失败 → failJob
+```
+
+**判据：源是 PG 时，`source-table` 里必须能看出三段（库.模式.表）。只看 `public.<表>` 就是漏了库名。**
+
+另外 **`$1_$2` 的编号是按从左到右的捕获组排的**，PG 三段下 `$2` 是 schema 而不是表名 ——
+目标表名要把表名那一段用对，必要时写死具体表名（见第 5.3 节「名字不一致时照抄用户目标名」）。
+
+对比 3.6.0 里同类 PG 源的可用写法（`yml/fat/easynode-pg-to-doris.yml` 的 `easynode.public.\.*`）能最快对齐形态。
+
+### 改反斜杠数量的坑（python 重写时）
+
+用 `str.replace` 批量改 route 的反斜杠会**把反斜杠翻倍**（`\\.` 变成 `\\\\`），YAML 不报错但匹配不到表。
+用 `re.sub` 按行重写再 `cat -A` 核对：
+
+```python
+import re
+s = re.sub(r"^  - source-table: .*$", "  - source-table: <库>.public.\\\\.*", s, flags=re.M)
+# 写回后 cat -A 目标行，确认是恰好的两个反斜杠字节（不是四个）
+```
+
 ## 4. 多环境共用一个 Doris：靠 route 区分，不靠 fenodes
 
 dev / fat / uat 三条 pipeline 的 `fenodes` 可能**完全一样**（同一个 selectdb 集群实例），环境隔离全靠 route 的目标库前缀：
