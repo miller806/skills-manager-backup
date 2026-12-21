@@ -596,6 +596,11 @@ JM 日志 grep 真正的第一个 ERROR（不是 TM 那两条关停噪音）：
   grep -a 'OutOfMemoryError' $JM | tail          ← SchemaRegistry 里 "Java heap space"
 ```
 
+⚠️ **但先看 TM 日志尾部排除「无 OOM 的自杀路径」**：若 TM 尾部是
+`Task did not exit gracefully within 180+ seconds` + `TimeoutException ... 10000 ms`，
+那是**另一条**触发（失败 task 退不出被强杀，源端断连最常见），**JM 里不会有 OutOfMemoryError**。
+两条路径判据与处置见下一节，别一律当 OOM 加内存。
+
 实测链条：某个作业重放一条**目标端表不存在的 DROP** → `DorisSchemaChangeException: Unknown table '<t>' in <db>`
 → `SchemaCoordinator.failJob()` → 作业每轮重启重放同一事件 → `SchemaRegistry` 堆累积耗尽
 → `OutOfMemoryError: Java heap space` → TM 关停超时 → exit 1 → 全集群 RESTARTING。
@@ -603,6 +608,131 @@ JM 日志 grep 真正的第一个 ERROR（不是 TM 那两条关停噪音）：
 
 判据：TM 死了但 `free -g` 有余量、`dmesg` 无 OOM kill → **不是机器内存问题，是 JVM 内某个作业的堆累积**，
 去 JM 日志找 `SchemaRegistry` / `OutOfMemoryError`，不要加机器内存。
+
+### ⚠️ TM 自杀的**另一条**路径：task 优雅退出超时（无 OOM，别找错方向）
+
+**同一个 TM 自杀症状有两种完全不同的触发，先分清楚再动手。** 上面那类是 JVM 内堆累积炸掉；
+这类**完全没有 OOM**（`grep -ac OutOfMemory <TM日志>` = 0），TA 日志尾部是这三行：
+
+```
+N 分钟前 ERROR  Task did not exit gracefully within 180+ seconds.
+         ERROR  Fatal error occurred while executing the TaskManager. Shutting it down...
+         INFO   Terminating TaskManagerRunner with exit code 1
+  Caused by: TimeoutException: Waiting for TaskManager shutting down timed out after 10000 ms.
+```
+
+机理：**某个 task 失败后卡在关闭流程里 180 秒没退**（多半是连接未落地、调用阻塞在 socket read）→
+TM 的 `TaskExecutor` 判定出现 `Fatal error` → 主动关停自己 → 关停也超时 → exit 1。
+**失败 task 本身只该重启那条作业，不该带走整个 TM —— 是「单 TM 承载全部作业」把局部故障放大成集群级失能。**
+
+**先找出是哪个 task 失败**（TM 日志里 fatal 之前的那条真 ERROR，不是那三条关停噪音）：
+
+```bash
+grep -an 'ERROR\|FATAL' $TM | cut -c1-200 | tail -30
+# 典型根因行（Postgres/MySQL 源端断连，实测）：
+#   ERROR PostgresScanFetchTask - Snapshotting of table <表> failed
+#     Caused by: PSQLException: An I/O error occurred while sending to the backend.
+#     Caused by: java.io.IOException: Stream closed          ← 源端把连接掐了
+```
+
+**源端在长跑的大表全量快照途中断连（`Stream closed`）是一条独立根因**，与 MySQL 的 binlog/server-id 那几类无关：
+源库对长时间全量大查询有心跳/超时/资源限制，连接被服务端关掉。处置是让源库放宽
+`statement_timeout` / `idle_in_transaction_session_timeout`（源库归自己管时可改），或 CDC 侧对超大表分片、调 fetch/timeout。
+
+⚠️ **`Stream closed` 多数**不是**源库主动断连，别急着甩锅给源库** —— 源端连接常在 TM 崩溃/重启的关闭流程里被连带关掉（客户端侧），
+所以先按下面的“源库体检”把源库排除掉，再回到单 TM 加固这条主因。
+
+#### 源库体检：回答“是不是源库/数据库的问题”（可落在任何 PG 源库上）
+
+用户问“是不是源库的问题”时不要猜，连上去看这几样（**全是只读**）；本机有 `psql` 就直接连，
+运维机没 `psql` 时可从 Mac 用 `/opt/homebrew/bin/psql`（`PGPASSWORD` 从 yml 取，别内联到命令串）：
+
+```sql
+-- ① 有没有主动杀查询/断连接的超时（全为 0 = 不会主动踢连接）
+select name||' = '||setting from pg_settings
+ where name in ('statement_timeout','idle_in_transaction_session_timeout','idle_session_timeout',
+                'tcp_keepalives_idle','tcp_keepalives_interval','max_connections','max_replication_slots');
+-- ② 连接数紧不紧 / 有没有长跑查询
+select state, count(*) from pg_stat_activity group by state order by 2 desc;
+select pid, now()-query_start as dur, left(query,80) from pg_stat_activity
+ where state<>'idle' and now()-query_start > interval '60 seconds';
+-- ③ 复制槽状态（active=f 且有事作业在 RUNNING = 槽没被消费，CDC 没连上来）
+select slot_name, active, wal_status, pg_size_pretty(pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn)) from pg_replication_slots;
+```
+判据：`statement_timeout=0` + `idle_*_timeout=0` + 连接余量充足 + 无长跑查询 + 复制槽 WAL 未积压
+= **源库健廉，`Stream closed` 不是它主动所致**，把方向拉回 Flink 侧。
+⚠️ `max_replication_slots` 记得看：多个 pipeline 各开一个逻辑槽，反复重建作业会累积，撞上限就再也建不了新槽。
+
+| 症状 | TM 日志特征 | 根因方向 |
+|---|---|---|
+| 堆炸掉 | `OutOfMemoryError: Java heap space` 出现在 JM/TM | SchemaRegistry 或算子累积（见上） |
+| 退不出被强杀 | `Task did not exit gracefully within 180+ seconds` + `TimeoutException ... 10000 ms` | 某个 task 卡在关闭，源端断连最常见 |
+
+两者处置不同，别把「TM 自杀」一律当成 OOM 去加内存。
+
+### ⚠️ 加固：拆成多个独立 TaskManager 进程（止血单点 TM）
+
+**「单 TM 承载全部作业」是本环境所有集群级失能的总开关。** 拆成 N 个独立 TM 进程后，一个作业的
+异常只带走它所在的那个 TM，其余作业不受影响 —— 这是治理上一节两条自杀路径的成本最低手段（无需拆 JM）。
+
+Flink 通过 **`FLINK_CONF_DIR` 环境变量**决定读哪份配置，所以每个 TM 用一份独立 conf 目录即可，
+**同一个 JM 下同时挂多个 TM，作业基于 slot 随机分配**（Standalone session 模式做不到「按环境把作业钉到指定 TM」，要精确隔离得每环境一套 JM，成本高，先别上）。
+
+```bash
+FH=/opt/native/flink-<ver>
+cp -a $FH/conf/config.yaml $FH/conf/config.yaml.bak_tmsplit_$(date +%Y%m%d-%H%M)   # 先备份
+for d in tm-dev tm-fat tm-uat; do rm -rf $FH/conf/$d; mkdir -p $FH/conf/$d; \
+  cp -a $FH/conf/config.yaml $FH/conf/$d/config.yaml; done
+# 每份只改两处：taskmanager.numberOfTaskSlots 与 TaskManager 段的 process.size
+#   例：5 槽/4 槽/4 槽，各 8G 堆（按 free 余量定，别把机器吃满）
+#   process.size 按行号 sed 改（见下坑），改完回读确认
+FLINK_CONF_DIR=$FH/conf/tm-dev FLINK_IDENT_STRING=tm-dev $FH/bin/taskmanager.sh start
+FLINK_CONF_DIR=$FH/conf/tm-fat FLINK_IDENT_STRING=tm-fat $FH/bin/taskmanager.sh start
+FLINK_CONF_DIR=$FH/conf/tm-uat FLINK_IDENT_STRING=tm-uat $FH/bin/taskmanager.sh start
+```
+
+⚠️ **`FLINK_IDENT_STRING` 必须每个 TM 各不相同，否则会互相踩。** `flink-daemon.sh` 的 pid 文件与日志前缀都带这个标识：
+```
+pid    = $FLINK_PID_DIR/flink-$FLINK_IDENT_STRING-$DAEMON.pid
+log    = flink-$FLINK_IDENT_STRING-$DAEMON-$id-$HOSTNAME
+```
+默认 `FLINK_IDENT_STRING=$USER`，三个同名 TM 会**写同一个 pid 文件**（`/tmp/flink-root-taskexecutor.pid`，多行挤在一起）、`taskmanager.sh stop` 也会互相误停。只改 `FLINK_CONF_DIR` 不改它 = 看似起了 3 个、实则 pid 管理全乱。改完 `ls -l /tmp/flink-*-taskexecutor.pid` 应看到 3 个不同文件、各自一行 pid。
+
+踩过的坑：
+- **改内存别用「匹配 `process:` 换行 `size:`」的正则** —— config.yaml 里 `process:` 与 `size:` 之间夹着注释行，
+  多行正则匹配不上、静默不改。直接按**行号** `sed -i '<行号>s/^      size: .*/      size: 8G/'`，改完必须回读确认那一行真的是新值。
+- 每份 conf 是**整份拷贝**（含 JM/REST/HA 段），TM 只读 `taskmanager.*` 与少数共享键，多出来的段无害 —— 别费劲裁剪。
+- 验收看 `GET /overview` 的 `taskmanagers: N` 与 `slots-total` = 各份 `numberOfTaskSlots` 之和。
+- 拆分**不会**让已死的 TM 复活，也不会自动重新分配已 RUNNING 的作业；作业会从 checkpoint 恢复。
+- 拆分让作业**基于 slot 随机分配**，不保证「dev 的作业落在 tm-dev」——要精确按环境钉死得每环境一套 JM，别声称做到了。
+
+#### 给拆出来的 TM 各自上 systemd（防「崩了没人拉」）
+
+只给 TM 上 systemd（不动 JM/ZK/HS）也是可接受形态——`Restart=always` 保证单个 TM 崩掉自动拉回，这就是本次止血要的效果。与整集群托管（`Type=oneshot`+guard）不同，单个 TM 走 **`Type=forking` + `PIDFile`**（`taskmanager.sh start` fork 出 java 进程即返回，`flink-daemon.sh` 已写好带 ident 的 pid 文件，正好当 PIDFile）：
+
+```ini
+[Service]
+Type=forking
+User=root
+Environment=FLINK_HOME=/opt/native/flink-<ver>
+Environment=FLINK_CONF_DIR=/opt/native/flink-<ver>/conf/tm-dev
+Environment=FLINK_IDENT_STRING=tm-dev
+PIDFile=/tmp/flink-tm-dev-taskexecutor.pid
+ExecStart=/opt/native/flink-<ver>/bin/taskmanager.sh start
+ExecStop=/opt/native/flink-<ver>/bin/taskmanager.sh stop
+Restart=always
+RestartSec=10
+StartLimitIntervalSec=0
+TimeoutStopSec=60
+```
+
+坑：
+- `PIDFile` 路径里的 `$FLINK_IDENT_STRING` **必须与 `Environment=` 里的一致**，否则 systemd 找不到进程、`Type=forking` 判定失败。
+- **手工起的 TM 与 systemd 起的不能共存**：先把手工进程 `taskmanager.sh stop` 掉、删残留 pid 文件，再 `systemctl start`——否则 pid 文件冲突、8081 侧看到重复注册。
+- **`TimeoutStopSec` 给足**（≥60s）：TM 关停本身就会 `waiting for shutting down timed out`，systemd 若在 10s 强杀会掩盖真实退出。
+- **上不到整机自启**：TM 有 systemd 不代表 JM/ZK/HS 有；机器重启后 TM 会起来但注册不上没起的 JM。要整机自启仍按上一节把四个组件全托管。
+- **验收用真杀一次**：`PID=$(systemctl show -p MainPID --value flink-tm-uat); kill -9 $PID`，等 20s 看 `systemctl is-active` 转回 `active` 且 MainPID 变了。同时确认**只有该 TM 上的作业受影响**（其余作业照跑）——这才证明隔离生效。
+- **切换/启用会中断作业一次**（停手工 TM → systemd 起），作业会从 checkpoint 恢复；`kill -9` 测试同理（该 TM 上几个作业会 RESTARTING 一两分钟再自愈），别当故障。
 
 恢复顺序（**先止血再重启**，否则只是续命）：
 1. 定位并**停掉/修好**那个反复触发 schema 异常的作业（cancel 掉是安全的，它本来也没在前进）；
@@ -779,6 +909,11 @@ grep -a 'stream load started for _0_' $TM   # sink 输出必带目标表名，�
 ```
 
 先把作业↔源库映射建起来：`grep -H -m1 'hostname:' yml/*/*.yml`。
+
+⚠️ **源库地址只能从 yml 的 `source.hostname` 读，不要凭业务记忆里的 IP 推断。** 同一个环境里
+常有两套完全无关的地址：业务应用自己依赖的 redis/kafka/PG 地址（在应用侧配置，不在这台 Flink 机上），
+与本 pipeline 的 `source.hostname`（连接数据源的地址）。把前者当成 CDC 源会被用户当场纠正。
+想确认“某 IP 出现在哪个配置文件”就 `grep -rln '<IP>' <yml目录>`，命中为空就说明它不是本机配置里的地址。
 
 **推论**：对整份 TM 日志直接统计关键词是错误的——8 个作业的行混在一起，`load failed` / `Failed to close` 的计数会被别的作业污染。必须先用 `--filter <源库IP>` 收窄再做计数，否则得出的「今日异常 N 次」全是废数据。
 
