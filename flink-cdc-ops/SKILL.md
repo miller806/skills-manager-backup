@@ -310,6 +310,26 @@ SchemaRegistry 堆耗尽 → **把共享 TaskManager 一起打死**（见上文�
 ```
 **止血优先**：只要该作业还在重启循环里，整台集群随时再挂一次。
 
+#### 选 ① 「在目标端补建该表」的具体做法（实测有效）
+
+目标端建表能让那条 DROP 落地，事件不再复现。源表往往**早已在源库被 DROP 掉了**，两边都用 `information_schema` 查不到，别在这上面卡住。
+
+**schema 的唯一权威来源 = CDC 日志里的 `CreateTableEvent` 行**（源表 DDL 事件被 checkpoint 记下来了，即使表已不存在也完整可读）：
+
+```bash
+grep -a -A2 'CreateTableEvent{tableId=<库>.<表>' $JM | head -20
+# 拿到形如：columns={`id` BIGINT NOT NULL '主键',`team_id` BIGINT NOT NULL '团队ID',...}, primaryKeys=id, comment=<表注释>
+# 直接照着拼目标端的列定义（类型/可空/PK 原样搬），注释也搬
+```
+
+⚠️ 这条 `CreateTableEvent` 在日志里**常被判 `is redundant for current schema ... just skip it`**（checkpoint 里有 schema 缓存），但**行本身照样打印出来**，里面带完整列清单 —— 别因为看到 `redundant/skip` 就跳过它去别处找 DDL。
+
+建表走 Doris HTTP query 接口（运维机无 mysql 客户端也能用，模板见 `references/sync-attestation.md` §4），`UNIQUE KEY(<pk>)` + `light_schema_change=true` + `enable_unique_key_merge_on_write=true` + `BUCKETS AUTO`，与其它已有表一致（先 `SHOW CREATE TABLE` 一张同库同前缀的表对形态）。JSON body 用 python 拼、base64 传，别在 ssh 命令行里手拼（引号会被截断）。
+
+**顺序：先补表 → 再看 TM**。若 TM 已被这条 DROP 打挂（`/overview` `taskmanagers:0`），补完表**必须再 `taskmanager.sh start`** —— 补表本身不会让已死的 TM 复活。
+
+验收：`SHOW TABLES FROM <db> LIKE '<表>'` 有值；再次检查 TM 日志新时段内**不再出现** `DorisSchemaChangeManager.dropTable` / `Unknown table` / `SchemaRegistry` OOM（grep 时间戳前缀过滤，别被旧的命中骗）。
+
 ### 容错 jar 覆盖矩阵（更新）
 
 ```
@@ -716,7 +736,8 @@ ss -tlnp | grep ':8081 ' || echo '8081 released'   # 确认端口释放再 start
 
 ⚠️ **`taskmanager.sh start` 每调一次就起一个新 TM**（只报「已有 N 个在跑」然后照样起，不做数量校验）。
 批量脚本里重复调用会瞬间把 slot 数翻倍。**启动前先 `pgrep -f TaskManagerRunner | wc -l` 确认是 0**，
-再按 `conf/workers` 的行数逐个 start。
+再按 `conf/workers` 的行数逐个 start。⚠️ **没有 `taskmanager.sh status` 子命令**（只有 `start`/`start-foreground`/`stop`/`stop-all`，传其它参数会回 `Usage:` 那一行），
+查 TM 起没起来**只能用 `pgrep -f TaskManagerRunner` 或 `GET /overview` 的 `taskmanagers`**，别用 `status`。
 
 ⚠️ **改完 S3/checkpoint 配置后 JM 和 TM 都必须重启**，并验证每个进程的启动时间都晚于配置修改时间：
 
