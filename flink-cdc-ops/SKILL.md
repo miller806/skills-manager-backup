@@ -722,6 +722,7 @@ select slot_name, active, wal_status, pg_size_pretty(pg_wal_lsn_diff(pg_current_
 |---|---|---|
 | 堆炸掉 | `OutOfMemoryError: Java heap space` 出现在 JM/TM | SchemaRegistry 或算子累积（见上） |
 | 退不出被强杀 | `Task did not exit gracefully within 180+ seconds` + `TimeoutException ... 10000 ms` | 某个 task 卡在关闭，源端断连最常见 |
+| 数据异常刷爆日志 | 同一条 `SinkWrapperException`（`getDecimal` 返回 null）重复上千次 | 源表 nullable DECIMAL 列，见上文根治节 |
 
 两者处置不同，别把「TM 自杀」一律当成 OOM 去加内存。
 
@@ -759,7 +760,52 @@ TM 进程没了 + 日志里成百上千条同一作业的 SinkWrapperException �
 3. 验收：其余作业从 checkpoint 自动恢复 RUNNING，`tasks.failed` 不再增长，TM 日志不再刷同一异常。
 
 ⚠️ **重启 TM 前必须先 cancel 那条作业** —— 否则 TM 一回来，那条作业立刻再抛同一异常、再把它打死一轮。
-根治是修源数据（该列在源表出现 NULL）或修 CDC 处理（升级/打补丁），但止血只需停那一条。
+
+#### 根治：nullable numeric → `debezium.decimal.handling.mode: string` + 精度归一 UDF
+
+**止血只是让集群活过来，作业本身仍然一跑就崩。要真正跑通必须改 pipeline 配置**（改源库数据不可行：源表本来就有合法 NULL；改 jar 属应用侧）。实测有效的组合是三层一起上，少一层就漏：
+
+```
+source   debezium.decimal.handling.mode: string        # numeric 以字符串进 CDC，绕开 DecimalData 解析
+sink     type: doris-tolerant
+         sink.properties.num_as_string: 'true'         # 字符串进 Doris
+         sink.properties.strict_mode: 'true'
+         sink.properties.max_filter_ratio: '0'
+transform  对 nullable numeric 列逐个 CAST(PG_EXACT(col, 38, 18) AS DECIMAL(38,18))
+pipeline   transform.decimal.precision.mode: UP_TO_38
+           user-defined-function: name=PG_EXACT, classpath=io.cregis.cdc.PgExactDecimal
+```
+
+**⚠️ 提交目录必须用含该 UDF 的那一版** —— 本环境里 `io.cregis.cdc.PgExactDecimal` **只存在于较新那版 CDC 目录的 `flink-cdc-doris-tolerant.jar`**，旧版目录的 jar 里根本没有这个类。**先验证再提交**，别假设两个目录等价：
+
+```bash
+python3 - <<'PY'
+import zipfile,glob
+for j in sorted(glob.glob('/opt/native/flink-cdc-*/*/lib/flink-cdc-doris-tolerant.jar')):
+    z=zipfile.ZipFile(j); print(j, 'PgExactDecimal' if any('PgExactDecimal' in n for n in z.namelist()) else 'NO-UDF')
+PY
+```
+用命中的那个目录的 `./bin/flink-cdc.sh` 提交（`FLINK_HOME` 指向同一套 Flink）。
+
+**transform 的 `source-table` 写短表名**（`public.<表>`，不带库前缀），与 `route:` 段用完整库名（`<库>.public.\\.*`）的写法**并存不冲突**，别因为两处格式不同就去「统一」它们。
+
+**验证期用 `restart-strategy.type: none`**（写进 `pipeline.flink-conf`）：遇错即停、不无限重试，不会把共享 TM 打死一轮又一轮。稳定后再改回 `fixed-delay`，否则线上小问题会停机不自动恢复。
+
+**验收顺序**（只看这几条，不要看 REST 计数）：
+
+```
+1. /jobs/{J}/exceptions        异常条数 = 0
+2. 新 TM 日志 NPE 计数          grep -cE 'toBigDecimal|NullPointerException' = 0
+3. 原来崩的那张表出现           Finished exporting ... for split public.<原崩溃表>
+4. 该表有 sink 落地证据          grep 'stream load started for _0_<原崩溃表>'
+5. /jobs/overview              期望作业数全部 RUNNING
+```
+
+⚠️ **判 NPE 有没有复发必须先按日志文件+时间戳隔离新老记录**。TM 日志是轮转的，重启后新 TM 可能写**另一个** `flink-root-taskexecutor-N-*.log`；对「当前在写的那个文件」全量 `grep -c` 会数进上一个进程遗留的历史 NPE，得出「还在崩」的假结论。**先 `ls -t` 找最新文件、再看它的首行时间戳是否晚于本次提交时刻**，再计数。
+
+⚠️ **`restart-strategy.type: none` 下作业失败是 FINAL，不会自己回来** —— 看到 `FAILED` 要去 `/jobs/{J}/exceptions` 读真实异常，不要以为跟 restart-strategy 配错有关。
+
+完整可抄的 yml 模板、三层配置各自的机理、以及「为什么必须用新目录」的判定脚本见 `references/decimal-npe-fix.md`。
 
 ### ⚠️ 判别「集体 RESTARTING」到底是资源饿死还是被异常拖垮
 
