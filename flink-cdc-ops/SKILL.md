@@ -968,6 +968,61 @@ HOSTS=(
 作业被有意取消过（`jobs-cancelled` > 0）的集群，期望值要相应下调，否则会常态误告警——
 拿不准就先问用户「这台实际应该跑几个作业」，别自己猜一个整数填进去。
 
+## JM 进程消失 + 8081 不监听 + TM 空转重生：先查磁盘，别先查配置
+
+**症状**：`ss -tlnp` 里 `8081`/`2181`/`6123` **一个都没监听**，但 `ps` 里 `pgrep -f taskexecutor` 能看到**若干 TaskManager，且它们的 `etime` 都只有二三十秒**（下次再看 PID 已经换了）。
+`systemctl status` 上 `flink-jm` / `flink-zk` / `flink-hs` 全是 `inactive (dead)`，而 `flink-tm-*` 是 `active running`。
+
+**这不是配置问题，先 `df -h /`。** ZK 和 JM 是两个「写盘失败即自杀」的组件，磁盘满会把它们按固定顺序带走：
+
+```
+/tmp 或数据盘写满
+  → ZK 写事务日志失败：ZooKeeperCriticalThread - Severe unrecoverable error, thread : SyncThread:0
+       java.io.IOException: No space left on device
+       at ...FileTxnLog.commit(FileTxnLog.java)
+  → ZK 退出，2181 没人听
+  → JM 的 Curator 拿不到 leader：KeeperException$ConnectionLossException: KeeperErrorCode = ConnectionLoss
+       → ERROR ClusterEntrypoint - Fatal error occurred in the cluster entrypoint
+       → JM 自杀退出（日志停在 Shutting StandaloneSessionClusterEntrypoint down）
+  → TM 找不到 JM，反复重生，每次活几十秒
+```
+
+**最关键的一条判据在被杀组件的日志里，不在 Flink 的报错里**：JM 日志只会说 `ConnectionLoss` / `Fatal error`，**看起来像 ZK 网络/HA 故障**。真因要去 ZK 日志找那行 `No space left on device`：
+
+```bash
+D=$FLINK_HOME/log
+grep -a -m3 'No space left on device' $D/flink-root-zookeeper-*.log     # 真因
+ls -lt --time-style=+%F_%T $D/*.log | head -6                          # 各组件最后写入时刻
+```
+
+**先分清「TM 空转重生」和「TM 进程整个消失」**（本 skill 另一节）：那个是 `pgrep -f TaskManagerRunner` 为 0、`/overview` 的 `taskmanagers: 0`；
+这里 TM **在**、`taskmanagers` 可能还不是 0，**是 JM 没了导致它们注册不上**。修法完全不同——那个是补 TM，这个是先放空间再按 ZK→JM→TM 顺序起。
+
+**处置顺序**：放空间 → `flink-zk` → `flink-jm`（JM 依赖 ZK，先起 ZK，且要等端口就绪再起 JM）→ `flink-tm-*` → 重新提交作业。
+
+⚠️ **别在空间没放出来之前重启 JM/ZK** —— 起来就会因为同一原因再死一次，白跑一轮排查。
+
+### 元凶常见形态：TM/JM 的 `/tmp` 工作目录残留
+
+Flink 每个 TM 进程启动都在 `/tmp` 建一个 `tm_<host>:<port>-<hash>` 工作目录（JM 是 `jm_<hash>`），**正常退出会清理，但反复崩溃/被 kill -9 就不会**——于是「崩溃 → 残留 → 占满盘 → 更容易崩」自我強化，攒到几十个、几十 G。
+
+```bash
+ls -d /tmp/tm_* /tmp/jm_* 2>/dev/null | wc -l
+du -csh /tmp/tm_* 2>/dev/null | tail -1
+ls -ltd /tmp/tm_* | tail -3        # 最老的几个 = 最早的崩溃时刻，可当故障起始时间用
+```
+
+删之前**必须确认没有活进程持有**（否则删了活也还在写、还可能伤到正在跑的作业）：
+
+```bash
+lsof +D /tmp 2>/dev/null | grep -c tm_      # 0 = 没人持有，可删
+```
+
+**删除前必须向用户确认**：若作业配了 RocksDB state backend，checkpoint 前的本地状态可能存在这些目录里，删掉后重启会从更早的 checkpoint 恢复（数据回退）。
+保守做法：先只清 `jm_*` 和无引用的老 `tm_*`，把盘放出来让集群能起，作业恢复状态另行评估。
+
+根治（否则下次再崩再攒）：把 TM 工作目录换到大盘，而不是留在 `/tmp`——`conf/config.yaml` 的 `taskmanager.tmp.dirs`（多目录逗号分隔）。
+
 ## `jobmanager.sh stop` / `taskmanager.sh stop` 不杀进程（pid 文件过期）
 
 **症状**：`./bin/jobmanager.sh stop` 打印 `No standalonesession daemon (pid: NNN) is running anymore`，
