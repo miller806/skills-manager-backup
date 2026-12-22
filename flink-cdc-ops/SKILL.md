@@ -1015,13 +1015,39 @@ ls -ltd /tmp/tm_* | tail -3        # 最老的几个 = 最早的崩溃时刻，�
 删之前**必须确认没有活进程持有**（否则删了活也还在写、还可能伤到正在跑的作业）：
 
 ```bash
-lsof +D /tmp 2>/dev/null | grep -c tm_      # 0 = 没人持有，可删
+# ✓ 正解：直接看有没有进程把 fd / cwd 指向这些目录。空输出 = 无人持有，可删。
+ls -l /proc/*/fd/* 2>/dev/null | grep -E '/tmp/(tm_|jm_)'     # 空 = 没有进程打开
+ls -l /proc/*/cwd  2>/dev/null | grep -E '/tmp/(tm_|jm_)'     # 空 = 没有进程以此为 cwd
+
+# ✗ 别用 `fuser -m /tmp/...`：/tmp 在根分区上时它会把 / 上所有进程都列出来，完全没有鉴别力，
+#    看到一长串 PID 会误判成「被占用」而不敢删。
+# 交叉证据：当前活着的 TM 进程 cwd 指向 / 或 /root（不是那些 tm_*），也说明它们无人使用。
+for p in $(pgrep -f 'TaskManagerRunner|StandaloneSession'); do printf '%s %s\n' $p "$(readlink /proc/$p/cwd)"; done
 ```
 
 **删除前必须向用户确认**：若作业配了 RocksDB state backend，checkpoint 前的本地状态可能存在这些目录里，删掉后重启会从更早的 checkpoint 恢复（数据回退）。
 保守做法：先只清 `jm_*` 和无引用的老 `tm_*`，把盘放出来让集群能起，作业恢复状态另行评估。
 
 根治（否则下次再崩再攒）：把 TM 工作目录换到大盘，而不是留在 `/tmp`——`conf/config.yaml` 的 `taskmanager.tmp.dirs`（多目录逗号分隔）。
+
+### ⚠️ 放完空间后单元起不来：先分清「真实启动方式」与 systemd unit 是否一致
+
+盘腾出来不等于服务能回来。两个必查点：
+
+**① 崩后 systemd 停在 `inactive (dead)` 不代表没配自启。** `Type=forking` 的 unit 进程死了但 `PIDFile`（默认 `/tmp/flink-<ident>-<daemon>.pid`）残留时，systemd 以为还跟踪着、`Restart=always` 不触发。先 `ls -l /tmp/flink-root-*.pid` 看有无残留。
+
+**② 先确认这套集群历史上到底是「怎么起来的」，再决定走哪条启动路径。** 不要因为 `flink-zk.service` 是 `enabled` 就默认它曾经成功跑过——查 `/root/.bash_history` 里实际敲过的启动命令（`grep -E 'start-cluster|zookeeper\.sh|jobmanager\.sh|taskmanager\.sh' /root/.bash_history`）。
+
+实测常见的两种情形：
+
+```
+history 里反复出现 start-cluster.sh / zookeeper.sh start <id>  → 集群本来就是手工/脚本起的
+  → 按该方式起（zookeeper.sh start <id> → start-cluster.sh），别去修 systemd unit
+unit 历史上就没成功过（如依赖脚本里要求本机免密登录、而 /root/.ssh 下从未配）
+  → 说出来「unit 与真实启动方式不一致」，别顺着没走通的分支修
+```
+
+⚠️ **`zookeeper.sh start <id>` 的 `<id>` 取 `zoo.cfg` 里 `server.<id>` 的那个数字**（本机 = 1），漏了 peerId 起不来。
 
 ## `jobmanager.sh stop` / `taskmanager.sh stop` 不杀进程（pid 文件过期）
 
