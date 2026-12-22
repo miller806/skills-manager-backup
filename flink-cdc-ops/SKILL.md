@@ -796,6 +796,19 @@ grep -a 'CREATE TABLE IF NOT EXISTS' $JM | grep -oE 'IF NOT EXISTS `[a-z_]+`\.`[
 ```
 见 `references/table-scope-and-routing.md` §0.1/§0.2。
 
+⚠️ **但先用 `type: doris-tolerant` 的自研 sink 时，route 写对了也可能完全不生效**：实测把 9 张表写成
+**显式精确映射**（无变量、无正则）后建表 SQL 仍全部落 `` `public`.`<表>` `` ——
+该 sink 是拿源端 `tableId` 的 `schemaName` 当 Doris 库名（PG 源就是 `public`），**没有读 route 结果**。
+判据：读 `flink-cdc-doris-tolerant.jar` 的 `DorisMetadataApplier.class` 常量池，见 `getSchemaName` / `setDatabase` 即证实。
+**通配/两段/三段/显式全排列都试过无效，别再反复改 route 写法** —— 这是 sink 侧代码问题。
+
+⚠️ **给配置类问题定调前，先确认作业到底提交上去了没有**：带 `PG_EXACT` UDF 的自研 jar 会在
+**提交阶段**（`FlinkPipelineComposer.translate`）抛
+`IllegalStateException: Cannot read PostgreSQL numeric metadata from CDC pipeline: DuplicateKeyException`
+（`io.cregis.cdc.PgNumericLookup.discover`），进程 `exit=1`、`/jobs/overview` 里**查不到新 jid**。
+此时**任何 yml 改动都影响不到运行结果**，因为作业从未起来 —— 先看提交是否成功、再看配置对不对。
+判据/取证见同文件末节（含「先手工跑它的 SQL 排除源库脏数据」这一步）。
+
 **验证期用 `restart-strategy.type: none`**（写进 `pipeline.flink-conf`）：遇错即停、不无限重试，不会把共享 TM 打死一轮又一轮。稳定后再改回 `fixed-delay`，否则线上小问题会停机不自动恢复。
 
 **验收顺序**（只看这几条，不要看 REST 计数）：

@@ -98,6 +98,62 @@ grep -ao 'stream load started for _0_[a-z0-9_]*' $TM | sort | uniq -c | sort -rn
 
 **改 route 后必须 cancel + 重新提交才生效**（route 是提交期解析的），改完不能只看文件。
 
+### ⚠️ 自研 sink 可能**根本不消费 route**：库名恒取源端 schemaName
+
+上面 §0.1 把「三段写法没匹配上」当成了 route 失效的一种。**但在用 `type: doris-tolerant`（SPI 自研 jar）时，
+route 写对也可能完全不起作用** —— 这一层要单独判，不要和「正则没匹配上」混在一起调。
+
+实测：9 张表逐一写成**显式精确映射**（`public.<表>` → `ods_easynode_fat.<表>`，无任何变量、无正则），
+建表 SQL 仍全部落在 `` `public`.`<表>` ``。把几种写法全试过一遍（两段 / 三段 / 显式 9 条）都落 `public`，
+说明**不是匹配问题，是这条 sink 压根没读 route 结果**。
+
+判据在自研 jar 的类里，读字符串常量即可确认：
+
+```bash
+python3 - <<'PY'
+import zipfile,re
+z=zipfile.ZipFile('/opt/native/flink-cdc-<ver>-1.20/lib/flink-cdc-doris-tolerant.jar')
+for n in ('io/cregis/cdc/DorisMetadataApplier.class',):
+    b=z.read(n)
+    print([s.decode() for s in re.findall(rb'[ -~]{5,60}',b) if b'SchemaName' in s or b'Database' in s])
+PY
+```
+
+出现 `getSchemaName` / `getTableName` / `setDatabase` 这组名字 = **sink 是拿源端 tableId 的 schemaName 当 Doris 库名**，
+PG 源的 schemaName 就是 `public`，于是无论 route 怎么写都落 `public` 库。
+
+**处置方向（交编码侧，不是运维侧能改的）**：验收「sink 是否消费 route」这条，只能靠建表 SQL 判据；
+确认不消费后，要么改 sink 让它读 route 结果，要么放弃 route、改由建表 SQL 直接写目标库名。
+**别再反复改 route 写法** —— 已经试过通配/两段/三段/显式全排列，无效。
+
+### ⚠️ 提交期硬门槛：`PgNumericLookup` 抛 `DuplicateKeyException` 时 config 怎么改都过不去
+
+**在用带 `PG_EXACT` UDF 的自研 jar 时，route/transform 的任何调整都可能被提交阶段的崩溃整体挡掉。**
+判别特征：进程 `exit=1`、**作业根本没提交上去**（`/jobs/overview` 里查不到新 jid），栈顶固定是：
+
+```
+Exception in thread "main" java.lang.IllegalStateException:
+  Cannot read PostgreSQL numeric metadata from CDC pipeline: DuplicateKeyException
+  at io.cregis.cdc.PgNumericLookup.discover(PgNumericLookup.java:69)
+  at io.cregis.cdc.TolerantDorisDataSinkFactory.createDataSink(TolerantDorisDataSinkFactory.java:40)
+  at ...FlinkPipelineComposer.translate(...) → CliExecutor.deployWithComposer → CliFrontend.main
+```
+
+链路发生在 **CLI 翻译配置阶段**（`FlinkPipelineComposer.translate`），与源库数据、与作业运行时都无关。
+`PgNumericLookup` 是配合 `PG_EXACT` 新增的类，做的事是查 `information_schema.columns` 拿 numeric 精度/scale
+再回读 pipeline 的 `sink-table` / `tables`；它的字符串常量里有
+`'No unique local CDC CLI pipeline file; retaining declared numeric types'`、`'Unsupported CDC table selection or mapping'`。
+
+**先自己排除一件事**：把它的 SQL 在 PG 上手工跑一遍，确认源库返回**没有重复行**——
+若源库本身无重复，就证明 `DuplicateKeyException` 来自它自己的 Map 构造，**不是源库脏数据**，
+别再往源库方向查（这一步能省掉一整轮排查）。
+
+⚠️ 这个异常**没有 `Caused by:` 链**，光看栈读不出具体哪两个 key 撞了；`PgNumericLookup.java:69` 那行
+落在当前 jar 的行号区间内也证实跑的就是这一版。
+**结论只能给到「该类有 bug，属应用侧」，不要试图用改 yml 绕过去** ——
+实测在 route 通配 / 三段 / 显式 9 条三种形态下都在同一行崩，说明触发条件不在 route 写法上。
+
+
 ## 2. `tables` 正则：不要用 python `re` 静态推断，要读日志里的解析结果
 
 用 `re.fullmatch` 拿 yml 原文去匹表名会得到「只能匹配 `ubs_a.b` 这种单字符库名」的错误结论——因为漏了第 0 节的点号替换。**正确姿势是读日志里那行解析结果**：
