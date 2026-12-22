@@ -1043,11 +1043,70 @@ for p in $(pgrep -f 'TaskManagerRunner|StandaloneSession'); do printf '%s %s\n' 
 ```
 history 里反复出现 start-cluster.sh / zookeeper.sh start <id>  → 集群本来就是手工/脚本起的
   → 按该方式起（zookeeper.sh start <id> → start-cluster.sh），别去修 systemd unit
-unit 历史上就没成功过（如依赖脚本里要求本机免密登录、而 /root/.ssh 下从未配）
+unit 历史上就没成功过（如依赖脚本里要求本机 ssh 回环登录、而该路径从未配通）
   → 说出来「unit 与真实启动方式不一致」，别顺着没走通的分支修
 ```
 
-⚠️ **`zookeeper.sh start <id>` 的 `<id>` 取 `zoo.cfg` 里 `server.<id>` 的那个数字**（本机 = 1），漏了 peerId 起不来。
+⚠️ **`systemctl start` 返回 `exit=1` 且服务卡在 `activating (start)`、`restart counter` 每 10-20s 加一，
+不要把修 systemd 当主线** —— 先看 `journalctl -u <svc>` 里 ExecStart 那条脚本自己依赖什么。
+实测 `flink-zk.service` 的 `ExecStart=.../start-zookeeper-quorum.sh` **在脚本内部会先对本机发起一次
+ssh 回环调用**（再在远端执行 `nohup ... zookeeper.sh start <id>`）；这条回环调用在本机没有配通时，
+服务就永远停在 `activating`，`Restart=always` 也只是无限重试。
+**判据：journalctl 里出现本机 ssh 回环调用失败的报错、且 `start-zookeeper-quorum.sh` 内部确实有
+ssh 调用 → 绕过 systemd，用该脚本真正依赖的方式起：`./bin/zookeeper.sh start <id>`。**
+
+⚠️ **`Type=forking` 的服务进程死了却仍显 `activating`/不重启，先查 `PIDFile` 残留**：
+`Type=forking` + `PIDFile=/tmp/flink-root-<daemon>.pid`（默认在 `/tmp`）的组合下，被 kill -9 的进程
+会让 pid 文件残留、systemd 以为服务仍被跟踪，`Restart=always` 不触发、状态卡住。
+`ls -l /tmp/flink-root-{zookeeper,standalonesession,historyserver}.pid` 看有无残留（内容是一行旧 pid）。
+**改 systemd 成可自拉之前先把残留 pid 清掉，否则测试结果会被旧状态污染。**
+
+### ⚠️ `start-cluster.sh` **不启动 ZooKeeper**，ZK 必须单独起
+
+`bin/start-cluster.sh` 只做两件事：HA 模式下 `MASTERS_ALL_LOCALHOST=true` 时本地调 `jobmanager.sh start`
+（否则逐台 `ssh`），末尾 `TMWorkers start`。**它一行都没碰 ZK**——所以「先起 ZK 再起集群」不是可选的谨慎，
+而是必需的两步：
+
+```bash
+./bin/zookeeper.sh start <id>     # 先起 ZK 并等到 2181 在听
+./bin/start-cluster.sh            # 再起 JM + TM（JM 起不来会连带 TM 注册失败）
+```
+
+判据：只跑了 `start-cluster.sh` 后 `ss -tlnp | grep ':2181 '` 为空、JM 日志报
+`KeeperErrorCode = ConnectionLoss` → 不是 ZK 挂了，是根本没人起它。
+
+### ⚠️ HA 模式下 REST 报 `ongoing leader election` **不能**据此判定集群没恢复
+
+**这是本类故障里最容易把自己引向错误结论的一条假信号。** 作业实际已经 RUNNING 并在同步数据时，
+REST 的三个端点仍可能连续返回：
+
+```
+GET /overview、/taskmanagers、/jobs
+  → {"errors":["Service temporarily unavailable due to an ongoing leader election. Please refresh."]}
+GET /overview 的 taskmanagers 可能还是 0
+```
+
+同时 JM 日志里**已经有了恢复完成的全部证据**：
+
+```
+JobManager successfully registered at ResourceManager, leader id: <id>
+LeaderContender has been registered under component 'job-<jid>' ... leaderLatchPath='/flink/default/leader/latch'
+was granted leadership with leader id ...
+Found 1 checkpoints in ZooKeeperStateHandleStore{namespace='flink/default/jobs/<jid>/checkpoints'}
+Restoring job <jid> from Checkpoint <N> @ <ts> located at s3://<bucket>/.../chk-<N>
+<作业名> (<jid>) switched from state RESTARTING to RUNNING
+```
+
+**判据：日志为权威，REST 在 HA + standalone session 模式下可能晚于选主/ResourceManager 就绪而一直报这个错。**
+不要据 REST 回「作业没恢复」，也不要去查背压/HA 配置/网络。数这两样即可：
+
+```bash
+grep -ac 'switched from state .* to RUNNING' $JM          # 恢复成功的作业数
+grep -a 'Restoring job' $JM | tail -5                      # 恢复点与来源路径
+```
+
+⚠️ **REST 口径与日志口径不一致时，验收清单只认日志** —— 汇报时说清「REST 还在报选主、但日志已显示 N 个作业 RUNNING 且在写数据」，
+不要为了等 REST 变绿而反复重启集群。
 
 ## `jobmanager.sh stop` / `taskmanager.sh stop` 不杀进程（pid 文件过期）
 
