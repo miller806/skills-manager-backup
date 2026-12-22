@@ -76,8 +76,12 @@ pipeline:
     restart-strategy.type: none      # 验证期：遇错即停，别拖垮共享 TM
 ```
 
-**`source-table` 写短表名**（`public.<表>`，不带库前缀）。这与 `route:` 段的 `source-table: <库>.public.\\.*`
-**格式不同但并存不冲突** —— 两者是不同段落的不同匹配语境，不要为了「看起来统一」去改任一处。
+**`source-table` 写短表名**（`public.<表>`，不带库前缀）。
+
+⚠️ **`route:` 段的 `source-table` 层数不要照抄模板 —— PG 源上写成三段（`<库>.public.\\.*`）在本环境实测会静默失效**：
+匹不上 → 走默认路由 → 建表落到 Doris 的 `public` 库而非目标库，作业照常 RUNNING、零报错。
+**用建表 SQL 实测哪层能匹配**（§五新检查项 + `references/table-scope-and-routing.md` §0.1/§0.2），
+不要为「统一格式」去改 transform 或 route 任一处（它们层数本来就可能不同）。
 
 `transform.decimal.precision.mode: UP_TO_38` 统一 decimal 精度上限，避免各列 scale 不一致。
 
@@ -147,7 +151,9 @@ transform:
       CAST(PG_EXACT(<col>, 38, 18) AS DECIMAL(38,18)) AS <col>
 
 route:
-  - source-table: <库>.public.\\.*
+  # ⚠️ 层数按实测定：三段（<库>.public.\\.*）在本环境实测静默失效（落错库），
+  #    先按两段 public.\\.* 试，提交后用 §五③ 的建表 SQL 判据确认落到目标库
+  - source-table: public.\\.*
     sink-table: <ods_env>.<前缀_><>
     replace-symbol: <>
     description: route public tables to <ods_env>
@@ -174,6 +180,16 @@ psql -c "select slot_name, active from pg_replication_slots where slot_name='<�
 # ③ 备份原 yml，命名沿用目录里已有 .bak_ 风格
 cp <yml> <yml>.bak_$(date +%Y%m%d-%H%M%S)
 ```
+
+**提交后立刻验 route 落库**（这一步常被跳过，跳过就等于赌）：
+
+```bash
+grep -a 'CREATE TABLE IF NOT EXISTS' $JM | grep -oE 'IF NOT EXISTS `[a-z_]+`\.`[a-z_]+`' | sort | uniq -c | sort -rn
+# `public`.`<表>`      = route 没生效，数据落到错库
+# `<ods_env>`.`<表>`   = route 生效
+```
+
+⚠️ 日志里会混着历史作业的建表 SQL，先按时间戳/文件隔离本次运行再看。
 
 ## 六、验收：只看五条，不看 REST 计数
 

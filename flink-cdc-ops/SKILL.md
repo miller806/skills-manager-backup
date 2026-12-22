@@ -787,7 +787,14 @@ PY
 ```
 用命中的那个目录的 `./bin/flink-cdc.sh` 提交（`FLINK_HOME` 指向同一套 Flink）。
 
-**transform 的 `source-table` 写短表名**（`public.<表>`，不带库前缀），与 `route:` 段用完整库名（`<库>.public.\\.*`）的写法**并存不冲突**，别因为两处格式不同就去「统一」它们。
+**transform 的 `source-table` 写短表名**（`public.<表>`，不带库前缀）。⚠️ **`route:` 段的 `source-table` 层数在 PG 源上不可凭直觉写** —— 写成三段（`<库>.public.\\.*`）在本环境**实测会静默失效**（建表落到 Doris 的 `public` 库，见下）；
+**用建表 SQL 判据实测是哪层能匹配**，别照抄、也别去「统一」两处格式（它们层数本来就不同）：
+
+```bash
+grep -a 'CREATE TABLE IF NOT EXISTS' $JM | grep -oE 'IF NOT EXISTS `[a-z_]+`\.`[a-z_]+`' | sort | uniq -c | sort -rn
+# 出现 `public`.`<表>` = route 没生效；出现 `ods_<env>`.`<表>` = 生效
+```
+见 `references/table-scope-and-routing.md` §0.1/§0.2。
 
 **验证期用 `restart-strategy.type: none`**（写进 `pipeline.flink-conf`）：遇错即停、不无限重试，不会把共享 TM 打死一轮又一轮。稳定后再改回 `fixed-delay`，否则线上小问题会停机不自动恢复。
 

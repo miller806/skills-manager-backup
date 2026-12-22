@@ -70,6 +70,34 @@ grep -a 'Final standard RegExp table capture list' $TM | tail -1                
 
 参考同目录已有的同类 yml（`<env>` 下其他 `*.yml`）对齐段名与缩进，不要凭记忆写段名。
 
+## 0.2 route 到底有没有生效：唯一硬判据是「建表 SQL 落在哪个库」
+
+**不要读 yml 判断 route 生效——yml 写对了也可能匹配不上。** 唯一可靠的证据是 sink 侧执行的真实建表语句：
+
+```bash
+grep -a 'CREATE TABLE IF NOT EXISTS' $JM | grep -oE 'IF NOT EXISTS `[a-z_]+`\.`[a-z_]+`' | sort | uniq -c | sort -rn
+```
+
+```
+IF NOT EXISTS `ods_fat`.`easynode_address`     ← 目标库+目标表名，route 生效
+IF NOT EXISTS `public`.`address`               ← 落到 public 库，route 没生效（静默失败）
+```
+
+同时用 stream load label 交叉验证（第二处证据，两者一致才敢下结论）：
+
+```bash
+grep -ao 'stream load started for _0_[a-z0-9_]*' $TM | sort | uniq -c | sort -rn | head
+```
+
+⚠️ **单 TM 混跑多个作业时，label 里的表名不能归因到具体作业**（多个作业表名会重名）——
+只能当「route 有没有生效」的形态证据，归属判断要靠建表 SQL 所在的库名或 SchemaOperator 的归一化行。
+
+⚠️ **同一份日志里会混着历史作业的建表 SQL**，`uniq -c` 计数含旧运行。判断本次有没有落对，
+要先按时间戳/日志文件把本次运行的段落隔离出来（`sed -n '起,止p'` 或 `ls -t` 取当前在写的文件），
+否则会数进上一次的 `public.<表>` 而误判「还在错」。
+
+**改 route 后必须 cancel + 重新提交才生效**（route 是提交期解析的），改完不能只看文件。
+
 ## 2. `tables` 正则：不要用 python `re` 静态推断，要读日志里的解析结果
 
 用 `re.fullmatch` 拿 yml 原文去匹表名会得到「只能匹配 `ubs_a.b` 这种单字符库名」的错误结论——因为漏了第 0 节的点号替换。**正确姿势是读日志里那行解析结果**：
@@ -157,7 +185,32 @@ route:
 #   SchemaCoordinator 随后 startSchemaChangesEvolve 失败 → failJob
 ```
 
-**判据：源是 PG 时，`source-table` 里必须能看出三段（库.模式.表）。只看 `public.<表>` 就是漏了库名。**
+**PG 源的 route 写法存在版本/环境差异，不要照抄任何一段就信 —— 用下面第 0.2 节的建表 SQL 判据实测。**
+
+两种写法都见过，且**哪层能匹配取决于 CDC 解析出的 `tableId` 到底是几段**：
+
+```yaml
+# 写法 A：带库名前缀（三段）
+route:
+  - source-table: easynode.public.\.*        # 期望匹配 <库>.<模式>.<表>
+    sink-table: ods_fat.easynode_$2
+
+# 写法 B：只写模式+表（两段）
+route:
+  - source-table: public.\.*                 # 期望匹配 <模式>.<表>
+    sink-table: ods_fat.easynode_<>
+```
+
+**关键事实：同一个 PG 源，日志里 CDC 内部的 `tableId` 打印出来是 `public.<表>`（两段，不含库名）**，
+例如 `CreateTableEvent{tableId=public.coin}`。`tables` 段必须写三段（`easynode.public.<表>`，PG connector 要求），
+但 **route 的 `source-table` 匹配的是解析后的 `tableId`，两者层数不一定一致**。
+
+⚠️ **实测过的一种失败**：`source-table: easynode.public.\.*`（三段）在该环境**完全没匹配上** →
+route 落空 → 走默认路由 → 建表 SQL 变成 `` CREATE TABLE IF NOT EXISTS `public`.`<表>` ``
+（写进 Doris 的 `public` 库，而不是目标库）。这个静默失败**在 3.6.0 和 3.7.0 上都存在**，
+且从 3.6.0 时代就有 —— 任务照常 RUNNING、零报错，只是数据全落错库。
+
+**所以：不要凭「三段才对 / 两段才对」下结论，按 §0.2 实测。** 层数记错就是把整库数据写到错库，且毫无报错。
 
 另外 **`$1_$2` 的编号是按从左到右的捕获组排的**，PG 三段下 `$2` 是 schema 而不是表名 ——
 目标表名要把表名那一段用对，必要时写死具体表名（见第 5.3 节「名字不一致时照抄用户目标名」）。
