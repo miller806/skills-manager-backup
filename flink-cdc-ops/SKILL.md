@@ -666,7 +666,7 @@ JM 日志 grep 真正的第一个 ERROR（不是 TM 那两条关停噪音）：
 
 ### ⚠️ TM 自杀的**另一条**路径：task 优雅退出超时（无 OOM，别找错方向）
 
-**同一个 TM 自杀症状有两种完全不同的触发，先分清楚再动手。** 上面那类是 JVM 内堆累积炸掉；
+**同一个 TM 自杀症状有多种触发，先分清再动手。** 上面那类是 JVM 内堆累积炸掉；
 这类**完全没有 OOM**（`grep -ac OutOfMemory <TM日志>` = 0），TA 日志尾部是这三行：
 
 ```
@@ -725,7 +725,72 @@ select slot_name, active, wal_status, pg_size_pretty(pg_wal_lsn_diff(pg_current_
 
 两者处置不同，别把「TM 自杀」一律当成 OOM 去加内存。
 
-### ⚠️ slot 超售：`NoResourceAvailableException` 的算术与加槽做法
+### ⚠️ TM 自杀的**第三条**路径：某作业的 sink 侧数据异常刷爆日志（无 OOM、无 schema 事件）
+
+**同一个 TM 自杀症状的第三种触发**，也是最容易被误判成「slot 不足」的一种：TM 日志尾部同样是
+`TimeoutException: Waiting for TaskManager shutting down timed out` + `exit code 1`，
+**但 JM 里既没有 `SchemaRegistry` OOM、也没有 schema DDL 事件** —— 真因是某条 pipeline 的
+**sink 处理单行数据时抛异常**，日志刷到几千次后把 TM 压死。
+
+实测形态（数据层，与 schema 层无关）：
+
+```
+SinkWrapperException: Failed to handle event DataChangeEvent{tableId=<库>.<表>, ... op=INSERT}
+  in DataSink wrapper.
+Caused by: java.lang.NullPointerException: Cannot invoke
+  "DecimalData.toBigDecimal()" because the return value of "RecordData.getDecimal(int,int,int)" is null
+```
+
+**判据：TM 日志里同一条 `SinkWrapperException` 反复出现（`grep -c` 上千次），且 failed 的 task 永远是同一条 pipeline。**
+这是 Flink CDC 读源表**可空的 DECIMAL 列**时的处理缺陷——源行该列是 NULL 时 sink 侧取 Decimal 为空指针炸掉。
+单行异常本该只重启那条作业，但**单 TM 承载全部作业**时，它被反复重启的重试风暴拖垮整个 TM。
+
+⚠️ **别把它当成 `NoResourceAvailableException` 的 slot 超售去加槽/加 TM** —— 那个是「TM 活着但 slot 不够」，
+这个是「TM 被某个作业的异常打死」。区分点：
+
+```
+TM 进程还在 + NoResourceAvailableException  → slot 超售，加槽/合 job
+TM 进程没了 + 日志里成百上千条同一作业的 SinkWrapperException → 数据异常打死 TM，停该作业
+```
+
+**处置顺序（先止血再重启，与 OOM 那条一致）**：
+1. 按 `tableId=` / 作业名定位到那条 pipeline，`PATCH /jobs/{J}?mode=cancel` 停掉它（它本来也在反复崩，停掉安全）；
+2. 再 `taskmanager.sh start` 把 TM 拉回来；
+3. 验收：其余作业从 checkpoint 自动恢复 RUNNING，`tasks.failed` 不再增长，TM 日志不再刷同一异常。
+
+⚠️ **重启 TM 前必须先 cancel 那条作业** —— 否则 TM 一回来，那条作业立刻再抛同一异常、再把它打死一轮。
+根治是修源数据（该列在源表出现 NULL）或修 CDC 处理（升级/打补丁），但止血只需停那一条。
+
+### ⚠️ 判别「集体 RESTARTING」到底是资源饿死还是被异常拖垮
+
+`/jobs/overview` 里**全部作业 RESTARTING 且 `tasks.running=0`** 时，两种成因表象一样（都是全员重启）：
+
+```
+A 资源饿死     TM 活着、slots 够但被别的作业占满 / 或 slots 总数不够
+               异常行 = NoResourceAvailableException（全部作业都报，不只一条）
+               → 处置：加槽 / 减作业 / 拆 TM
+B 被异常拖垮   TM 已死（/overview taskmanagers=0 或 ps 无 taskexecutor）
+               异常行 = 只有**一条**作业反复刷 SinkWrapperException / 致命数据异常
+               → 处置：cancel 那条作业 + 重启 TM
+```
+
+**先查 TM 还在不在**（`ps -eo pid,etime,rss,args | grep [t]askexecutor` / `GET /overview` 的 `taskmanagers`），
+再 grep 异常行是「全员都报」还是「只有一条」——这一步决定是加资源还是停作业，方向错了白折腾。
+
+### ⚠️ 单 TM 下一作业崩 → 全员 RESTARTING 的真实放大链（本环境常态）
+
+不要只看「全员 RESTARTING」就判集群故障。单机 Standalone 把全部 slot 压在一个 TM 进程里，
+**任何一条 pipeline 的致命异常都会经由「TM 死 → 全员 NoResourceAvailableException」放大成集群级失能**：
+
+```
+某作业反复抛致命异常（schema 事件 / 数据异常）
+  → TM 被打死（OOM 或退出超时）
+  → 其余作业全部报 NoResourceAvailableException（因为它们也没 TM 了）
+  → 表面看像「集群级资源故障」，实为单一作业的局部故障被单点 TM 放大
+```
+
+判据：先定位**被打死的 TM 的死亡时刻**，再看那个时刻前后**哪条作业在反复抛异常**——那条才是根因，
+其余 RESTARTING 是受害者。**只停那条作业 + 重启 TM 即可全员恢复**，不需要动配置、不需要加机器资源。
 
 **症状**：作业（尤其新重提的那个）反复 RESTARTING / 抢不到资源，异常为
 `NoResourceAvailableException: Could not acquire the minimum required resources`；
