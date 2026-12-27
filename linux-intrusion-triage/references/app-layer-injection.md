@@ -36,7 +36,7 @@ tr '\0' '\n' < /proc/"$pid"/environ | grep -E '^pm_(out|err)_log_path='
 UBS Flowable 排查顺序（按部署版本复核）
 
 1. 从 `StrategyServiceImpl` 的创建与更新追到 `strategy.process_node_json` 中的审批节点及审批人，另查 `sign_person_json`、`strategy_rule.rule` 和 `strategy_decision.process_node_json`。保留逻辑删除记录。以 `team_id` 和 `strategy_id` 关联规则。核实哪些决策类型会部署流程。用 `rg -n 'S0016|checkStrategyEnableCreated|baseMapper.insert|saveAndDeployModel'` 比对错误码抛出位置与写入顺序。若新增请求在额度检查阶段返回 S0016，该调用尚未写入。追查更早的创建、更新及其他实例上的成功操作，不要按失败请求里的名称或团队整批删除。
-2. 跟进 `FlowModelService` 的单人审批人映射和多人参数映射。查 `flw_category_param.model_id` 对应的 `param_key`、`param_value`。核对 `FlowServiceImpl` 如何把参数作为运行变量传给引擎。普通流程也会包含表达式，需结合字段语义判读。
+2. 跟进 `FlowModelService` 的单人审批人映射和多人参数映射。查 `flw_category_param.model_id` 对应的 `param_key`、`param_value`。核对 `FlowServiceImpl` 如何把参数作为运行变量传给引擎。普通流程也会包含表达式，需结合字段语义判读。按创建和更新入口分别追到模型生成，检查节点递归是否覆盖全部后继节点。区分用户文本直接写入可求值字段与服务端固定表达式读取已校验变量值。检查分支条件等其他可求值字段时，先读调用方确认实际传入值和输入来源，再定性。
 3. 先用 `information_schema.columns` 核对库、大小写、表前缀和类型。绑定团队参数后查当前映射，先返回元数据，避免在主库全表转换 BLOB。
 
 ```sql
