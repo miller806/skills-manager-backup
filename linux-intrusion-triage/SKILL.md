@@ -5,6 +5,10 @@ description: Use when checking a host for signs of intrusion (入侵排查).
 
 # Linux Intrusion Triage (入侵排查)
 
+## When to Use
+
+用于 Linux 主机疑似失陷、应用层异常执行、恶意规则持久化及处置后复查。服务异常与安全告警同时出现时并行核对两条证据链。
+
 Read-only compromise assessment of a Linux host. The deliverable is a **verdict backed by an evidence chain**, not a list of commands you ran. Every "异常" you report must either be explained (with the mechanism) or escalated with a concrete next command — an unexplained anomaly is an unfinished job.
 
 两种采集方式，产物完全相同（`report.html` 网页版 + `report.txt` 14 段 / `summary.txt` / `samples.tgz` / `samples_manifest.txt`）：
@@ -20,12 +24,12 @@ Read-only compromise assessment of a Linux host. The deliverable is a **verdict 
 
 ## 铁律
 
-1. **Only read.** No `rm`, no `chmod`, no service restarts, no config edits during triage. Collection scripts may `grep`/`find`/`stat`/`ps`/`ss` and nothing else.
+1. **生产排查默认只读，优先保持服务可用。** 分开确认取证、封禁、停服、数据变更的授权范围。隔离前说明具体实例及业务影响，不能仅凭相同 JAR 把新实例算入已授权停服范围。用户要求不停服时立即停止后续停机、重启、杀进程和等效断流操作，即便此前授权过隔离。保留已运行实例，已停实例不擅自拉起。发现并行操作或 PID 变化先复核 `pm2 ls`、`ps -p "$pid" -o user,lstart,comm`、`ss -lntp` 和启动日志，不循环强停。分开报告进程在线、端口监听和业务就绪。涉及支付审批时，优先提出经授权的定向限制，禁止绕过审批或风控放行。
 2. **Say "未发现入侵" only after the passive checks pass**, and list which checks passed — a bare "没问题" from an intrusion check is worthless to the user.
 3. **Before creating any file on the host, check whether it is your own leftover.** Collections run from earlier sessions leave `/tmp/*.sh`, `/tmp/chec*.sh`, `/tmp/m1.sh` etc. Grep them for write/exfil primitives (`curl|wget|nc|base64|chmod|authorized_keys|crontab|> /|useradd`) — empty output means they are triage leftovers, and you must say so rather than reporting them as implants.
 4. **时间窗纪律：任何 CRITICAL 必须有窗口内的时间戳。** 按 mtime 过滤后再判级——一份 2024 年的扫描残留和今天植入的后门，在 `grep -rl` 眼里长得一模一样。窗口外的同特征文件只计数、降级为 INFO，不进取证包（否则 400 条上限会被历史垃圾占满，真样本反而漏采）。
-5. **区分「探测型载荷」和「执行型代码」，这决定定性。** `oastify/interactsh/burpcollaborator` 命中的文件默认只证明「有人试过」，不证明「进来了」。必须再单独统计 webshell 代码（`Runtime.getRuntime().exec` / `<%@ page` / `eval($_POST`）和反弹 shell（`/dev/tcp/`、`bash -i >&`、`nc -e`）的数量：两者皆为 0 才能判「扫描/渗透测试遗留」，任一非 0 立即按真实入侵升级。细节见判读表。
-6. **文件名不是定性依据，`POC-*` / `MARKER_*` / `*-poc` 这类「看起来像测试标记」的名字两头都骗人。** 真实攻击者同样会用这种命名（伪装成别人家的演练来拖延处置），自家演练也会留下真实外联。定性只认三样：载荷是不是执行型（铁律 5）、有没有向外部域名/IP 外联、有没有数据被打包下载。任一成立即按真实入侵处置，哪怕文件名里写着 POC；三者全无才可在报告里写「疑似扫描/演练遗留」，并且**把结论交给用户确认，不自行清理**。
+5. **区分「探测型载荷」和「执行型代码」，这决定定性。** `oastify/interactsh/burpcollaborator` 命中的文件默认只证明「有人试过」，不证明「进来了」。必须再单独统计 webshell 代码（`Runtime.getRuntime().exec` / `<%@ page` / `eval($_POST`）和反弹 shell（`/dev/tcp/`、`bash -i >&`、`nc -e`）的数量：命中后立即升级调查，先区分日志中的提交文本与实际落地代码。两项都为零仍需排查应用内执行。细节见判读表。
+6. **文件名不是定性依据，`POC-*` / `MARKER_*` / `*-poc` 这类「看起来像测试标记」的名字两头都骗人。** 真实攻击者同样会用这种命名（伪装成别人家的演练来拖延处置），自家演练也会留下真实外联。按载荷所在位置、异常进程及调用链、关联的非预期网络行为和数据访问分别判定。只有提交文本或普通业务外联时不能断言已失陷。报告证据缺口，不自行清理。
 
 ## Procedure
 
@@ -143,23 +147,11 @@ A fingerprint matching a key you hold locally means the entry is **your own oper
 6. **横向必查**：全批次 IP 的常见管理端口外部可达性（§6 的 `nc -G 3 -z -v`），以及同一 IOC 是否出现在多台——同特征多机命中意味着横向移动，攻击窗口要按最早那台算。
 7. **每份报告的 CRITICAL 先自证一遍「不是我自己」再下判定。** 三个固定自指形态：`tee $OUT/report.txt` 进程、`$OUT.log`（内含脚本自己的 IOC 正则 banner）、父进程是 `containerd-shim` 的 `sh -c` 业务启动脚本。逐条判据、以及「收紧 report 目录不排除历次输出会被当成新载荷」的打包口径见 `references/fleet-multi-host.md` §7。收尾删净 `/tmp/ops-triage-<date>*` 自己的产物，否则下一轮 IOC 扫描会把它们原样报成植入。
 
+## 应用服务入侵检查（主机扫描零命中也要做）
+
+收尾前按服务、端口和时间窗核对应用异常日志、访问日志与进程树。主机扫描可能漏掉由业务数据触发的执行。只抽查日志尾部时写明覆盖范围。区分请求尝试、表达式求值、命令执行、文件读取和数据外传，逐项标注证据。用户问查哪些表时，先核对业务源码、部署包与实际库结构，再按优先级给出表、字段、关联键及只读查询，明确哪些实际执行过。用户准备清除业务数据时，先交付候选记录、关联实例、禁用和删除的业务副作用及恢复范围。只读核查阶段不改数据，不向可疑接收端发起连接，避免污染出站证据。Java 线程阻塞、入口归因和持久化规则回溯见 `references/app-layer-injection.md`。
+
 ## 无法登录目标机时：离线模拟验证
-
-## 主机层 CRITICAL=0 但用户追问「是不是被入侵」→ 下一个平面是应用层注入
-
-主机层采集脚本按「落地文件/进程/账户」判分；攻击全程走 HTTP 时磁盘上没有任何新文件，永远零分。**收尾前必须单独扫应用日志**：
-
-```
-ls -l /proc/<svc-pid>/fd | grep '\.log'        # 先从进程反查日志路径
- grep -c "getClass().forName" <error.log>       # 表达式注入（Flowable/EL/SpEL）
- grep -c "Runtime.getRuntime().exec" <error.log>
- ps -eo pid,ppid,etime,args | grep '[h]ead -c '
- ps -eo args | grep -c '[h]ead -c '            # 越积越多 = 逐次 exec，不是定时任务
-```
-
-`/strategy` 这类业务接口若把请求体整包打成 `ErrorVisitAspect` 日志，**攻击者塞进去的 Java 表达式原文就在日志里**（`''.getClass().forName('java.net.URL')…Runtime.exec…head -c 3000 <pm2 json>` + 外传 `http://ip:port/x?d=`）。那个被反复 fork 的 `sh -c` 子进程挂在业务 JVM 下（`ppid` == 该 Java pid），不是 crontab——查不到 cron 条目就不要往定时任务方向归因。
-
-判读与处置（已执行 = 已失陷，不是「脆弱性」；被读出的配置文件和 `/proc/self/environ` 按凭据已泄露轮换）见 `references/app-layer-injection.md`。
 
 用户说「你不能登录这台机器」不是让你空口交付。用本地 docker 把脚本**真跑一遍**，覆盖三类现场：
 
@@ -184,7 +176,7 @@ Details and the full table: `references/benign-vs-malicious-signals.md`. The thr
 
 - **One pid flooding tens of thousands of `error: no more sessions` lines is an SSH multiplexing client, not an attack.** Verify: the pid is the *only* pid producing that message; the first and last timestamps bracket exactly one session's `session opened`/`session closed` pair (`sshd[<pid>]`); the live `/var/log/secure` currently has 0 such lines; the count in the rotated file dates from a single long-lived connection. Mechanism: a VS Code Remote-SSH / Gateway-style client opens more channels than `MaxSessions` allows and sshd logs an error per rejected channel. Say "日志噪音" and name the client.
 - **Thousands of `Failed password` from one IP with zero `Accepted` from it is scanning, not compromise.** Report the accepted-login table separately from the failure counts; brute force only matters when it lands an `Accepted`.
-- **An `Accepted` login from the office egress IP attributed to `root` is the运维 conversation itself.** Map every accepted source IP to a known operator before treating repeated logins as suspicious.
+- **办公出口和公钥指纹只能佐证登录来源。** 用当前 `SSH_CONNECTION` 的源端口、时间及 sshd 会话记录区分本次操作。共享出口、相同公钥或相邻 sudo 记录无法独立证明操作者身份。
 
 ## 处置阶段（用户明确说「清掉」之后才进入）
 
@@ -197,14 +189,14 @@ Details and the full table: `references/benign-vs-malicious-signals.md`. The thr
 3. **不要停用系统服务。** 只删恶意条目、保留系统条目：`logrotate`/`sysstat`/`e2scrub` 依赖 cron，`systemctl stop cron` 是过度处置，等于给机器留一个「重启后不轮转日志」的新故障。拿快照目录做白名单基准——遍历 `$EV/cron/*`，跳过系统项，其余才进清单。
 4. **按名字模式全盘跑一遍，再复查一遍。** 路径穿越能写到 web 根以外任何位置（`/web /opt /home /srv /var/www /usr/local /etc /root` 都可能命中），只清上传目录会反复「复活」。用 `-xdev` + 明确根目录列表，不要裸全盘 `grep -rl`（必超时）。
 5. **复查要给数字，不给形容词**：恶意进程 0、异常监听端口 0、`/etc/cron.d` 只剩系统文件、窗口内 webshell 后缀文件 0、`/etc/ld.so.preload` 不存在、`authorized_keys` 只有已知 key、业务进程数与本地探活 HTTP 码。
-6. **必须回答「攻击是否仍在进行」**：看 nginx access log 最后一条时间戳（`grep -a` 取）。还在打就先 `conf.d/00-block-attackers.conf` 里 `deny <ip>;` + `nginx -t && nginx -s reload`，并在汇报第一行写明。封 IP 只是止血，入口（上传穿越 / actuator 未授权 / 中间件控制台）不修，换 IP 就能再进来——汇报里要把「已止血」和「已修复」分开写。
+6. **必须回答「攻击是否仍在进行」**：分别核对最后一次可疑请求、实际执行及外联时间，注明观察截止点。阻塞请求可能延迟记日志，单次无连接不能证明攻击停止。确认可信入口、影响和授权后才能封禁，回读实际生效规则并注明是否持久化。封 IP 只是止血，入口（上传穿越 / actuator 未授权 / 中间件控制台）不修，换 IP 就能再进来——汇报里要把「已止血」和「已修复」分开写。
 7. **删完账号别急着收工，会话层凭据要单独吊销。** 删库里的用户、改口令、删接口都不会让已签发的 token 失效：token 存在 redis / oauth2 表里，TTL 未到就照样能调业务接口，用户的现象是「接口都删了怎么还能用」。查法与吊销清单见 `references/session-token-revocation.md`；验收必须用旧 token 重放一次拿到 401，而不是报「已删 N 个 key」。
 
 多根目录清单、manifest 脚本骨架、误伤防护、封堵生效性验证见 `references/containment-blocking.md`；`/tmp`·`/dev/shm` 残留（攻击者私钥、自写 DB 客户端、探测输出）的快照→清单→删→复查四步模板与判读表见 `references/tmp-residue-cleanup.md`（同文件的 §5 覆盖「清掉自己历次排查留下的脚本」：plan/apply 两段式现成脚本 `scripts/ops-triage-cleanup.sh`、报告先归档、root 文件需 sudo、大目录先 `du -sh` 复核）。
 
 ## Pitfalls
 
-- **On this Mac, SSH to fleet hosts needs `-o BindInterface=en1`.** The machine is dual-homed (en1 = internal 192.168.x); with the default route on the other interface, a plain `ssh` to some hosts is accepted then dropped with `Connection closed by <ip> port 22`, which looks exactly like a host-side firewall. If a connection that worked minutes ago closes instantly, retry with `BindInterface=en1` before diagnosing the remote side. Also pass `-o BatchMode=yes -o StrictHostKeyChecking=no -o ConnectTimeout=12`.
+- **On this Mac, SSH to fleet hosts needs `-o BindInterface=en1`.** The machine is dual-homed (en1 = internal 192.168.x); with the default route on the other interface, a plain `ssh` to some hosts is accepted then dropped with `Connection closed by <ip> port 22`, which looks exactly like a host-side firewall. If a connection that worked minutes ago closes instantly, retry with `BindInterface=en1` before diagnosing the remote side. For key authentication use `-o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=12`. Verify changed host keys independently before reconnecting.
 - **`ssh_exec.py`/remote calls have a 30s ceiling — split compound collections.** Pipe a script (`ssh … 'bash -s' < script.sh`) instead of a long one-liner chain; one script per phase, and keep each phase's grep bounded. A single giant script times out and loses everything with it.
 - **Do not report `/tmp/*.sh` as implants without the provenance grep.** Their names (`chec.sh`, `k1.sh`, `m9.sh`) look like attacker staging but are the previous triage session's own scripts.
 - **自己上传的脚本一律用 `ops-triage-<YYYYMMDD>-<用途>.sh` 命名，禁止 `ioc2.sh` / `hunt*` / `nb.sh` / `nssh` / `o_1280297` 这类名字。** 攻击风格或裸名字的脚本在下一轮排查里就是误报源，也会让用户怀疑「是不是被入侵了」。采集输出目录用 `/tmp/ops-triage-<date>-out/`；不留 0 字节半成品；一次性脚本用完即删，需要保留的放 `/root/evidence-<date>/`。验收口径：`ls /tmp` 时每条都能从文件名看出「运维排查、哪天生成」。
