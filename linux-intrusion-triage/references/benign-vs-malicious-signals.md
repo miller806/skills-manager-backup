@@ -18,6 +18,14 @@ A triage verdict hinges on explaining the loudest anomaly. Each row is what the 
 | 上传目录里几百个样本「堆着」无人清理 | 入口写入成功但从未被执行（access log 对这些文件名 0 命中），攻击者有探针无落地 | 访问日志里出现对这些文件的 GET/POST，或文件被应用进程读入过 |
 | `auditd` active with `No rules` | Treated as a *hardening* gap, reported as such | Never evidence of intrusion by itself |
 
+| `/bin/sh -c <read-a-file-cmd>` × N under one Java pid, etimes all different and growing | Parent is cron/systemd; fixed interval; entry exists in `crontab -l` / `/etc/cron.d` | `ppid` is a business JVM; no cron/systemd entry; `bash_history` = 0; count grows over minutes and `loadavg` climbs (load 1.3→4.9). Per-request `Runtime.exec` = **injection in progress**, go grep that service's error.log |
+| Job-parameter log line containing `''.getClass().forName(...)` / `Runtime.getRuntime().exec` / `.newInstance('http://')` | — (never benign) | Real Flowable/EL/SpEL injection; the request body was executed server-side. Count it, extract source IP + exfil URL + executed command, then treat as compromised |
+| Outbound to a raw IP:port with a `?d=` base64 payload | — (never benign) | OOB exfiltration channel. Even if the IP is unreachable from the host, the file was already read into memory — report "read" as fact, "exfil complete" as unknown |
+
+## Fake `grep -a` trap on app logs
+
+App logs that got binary junk interleaved make plain `grep` return `Binary file … matches` with no timestamp — that reads like "the attack stopped". Always `grep -a` / `grep -ac`. And when the log has both `Error while evaluating expression` (just tried) and evidence of actual execution (a live `sh -c` child), report them separately — the first proves attempt, only the second proves execution.
+
 ## Log rotation traps
 
 - `last` reads only the current `/var/log/wtmp`. After rotation it starts at the rotation time and every session looks recent — read `wtmp-<YYYYMMDD>` for the actual window.

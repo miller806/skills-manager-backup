@@ -145,6 +145,22 @@ A fingerprint matching a key you hold locally means the entry is **your own oper
 
 ## 无法登录目标机时：离线模拟验证
 
+## 主机层 CRITICAL=0 但用户追问「是不是被入侵」→ 下一个平面是应用层注入
+
+主机层采集脚本按「落地文件/进程/账户」判分；攻击全程走 HTTP 时磁盘上没有任何新文件，永远零分。**收尾前必须单独扫应用日志**：
+
+```
+ls -l /proc/<svc-pid>/fd | grep '\.log'        # 先从进程反查日志路径
+ grep -c "getClass().forName" <error.log>       # 表达式注入（Flowable/EL/SpEL）
+ grep -c "Runtime.getRuntime().exec" <error.log>
+ ps -eo pid,ppid,etime,args | grep '[h]ead -c '
+ ps -eo args | grep -c '[h]ead -c '            # 越积越多 = 逐次 exec，不是定时任务
+```
+
+`/strategy` 这类业务接口若把请求体整包打成 `ErrorVisitAspect` 日志，**攻击者塞进去的 Java 表达式原文就在日志里**（`''.getClass().forName('java.net.URL')…Runtime.exec…head -c 3000 <pm2 json>` + 外传 `http://ip:port/x?d=`）。那个被反复 fork 的 `sh -c` 子进程挂在业务 JVM 下（`ppid` == 该 Java pid），不是 crontab——查不到 cron 条目就不要往定时任务方向归因。
+
+判读与处置（已执行 = 已失陷，不是「脆弱性」；被读出的配置文件和 `/proc/self/environ` 按凭据已泄露轮换）见 `references/app-layer-injection.md`。
+
 用户说「你不能登录这台机器」不是让你空口交付。用本地 docker 把脚本**真跑一遍**，覆盖三类现场：
 
 ```bash
