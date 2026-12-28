@@ -36,7 +36,125 @@ IllegalArgumentException: No matched tables found. Please verify:
 
 看到这条 `No matched tables found` 先查 `tables` 行的**字节级反斜杠个数**（`python3 -c "print([ord(c) for c in line])"`，92 = `\`），别去查权限或库名。
 
-## 1. `tables` 正则：别用 python `re` 静态推断，要读日志里的解析结果
+## 5.3 往某个环境的 yml 里批量加表（用户给「源表 → 目标表」对照清单）
+
+常见需求：用户贴一串映射，让你改 `/opt/native/flink-cdc-<ver>-1.20/yml/<env>/` 下的配置。
+
+**改前先读 yml 的结构再动手**：确认它是「全库通配」还是「逐表列举」。若是通配 `(\.*).(\.*)`，用户列的表**本来就已被覆盖**——
+先查这些表在目标端存不存在、有没有数据，再告诉用户“不用改配置，是同步自身的问题”，而不是往里塞重复表名。
+
+若确为逐表列举，固定改三处（**漏任一处都是静默失效**）：
+
+```yaml
+source:
+  tables: <库>.<表1>,<库>.<表21>,...        # ① 源表清单（逗号分隔，不加空格）
+route:
+  - source-table: (<库>).(<表1>)
+    sink-table: ods_<env>.$1_$2              # ② 路由：两条规则即可，不必一表一写
+  - source-table: (<库>).(<表2>)
+    sink-table: ods_<env>.easynode_$2        # 目标名与源表名不同名时必须显式写死
+pipeline:
+  parallelism: 1                             # ③ 新增表会从头快照，改动期间别调并行
+```
+
+**用户给的「源表 → 目标表」名字不一致的地方（如某表前缀被剥掉/限长）必须照抄用户的目标名**，
+不要自己按 `$1_$2` 推导——推导出的名字与既有目标表不一致时，CDC 会另建一张新表，数据看起来“同步了”但落错表。
+
+改完固定三步验收，不要只看“文件改了”：
+
+```bash
+python3 -c "import yaml;d=yaml.safe_load(open('<yml>'));print(d['source']['tables'][:200]);print(d['route'])"   # YAML 能解析 + 结构对
+./bin/flink-cdc.sh <yml>                                                                                      # 真提交，不下发不算数
+grep -a 'Final standard RegExp table capture list' $TM | tail -1                                                # 运行时确实收下了这批表
+```
+
+参考同目录已有的同类 yml（`<env>` 下其他 `*.yml`）对齐段名与缩进，不要凭记忆写段名。
+
+## 0.2 route 到底有没有生效：唯一硬判据是「建表 SQL 落在哪个库」
+
+**不要读 yml 判断 route 生效——yml 写对了也可能匹配不上。** 唯一可靠的证据是 sink 侧执行的真实建表语句：
+
+```bash
+grep -a 'CREATE TABLE IF NOT EXISTS' $JM | grep -oE 'IF NOT EXISTS `[a-z_]+`\.`[a-z_]+`' | sort | uniq -c | sort -rn
+```
+
+```
+IF NOT EXISTS `ods_fat`.`easynode_address`     ← 目标库+目标表名，route 生效
+IF NOT EXISTS `public`.`address`               ← 落到 public 库，route 没生效（静默失败）
+```
+
+同时用 stream load label 交叉验证（第二处证据，两者一致才敢下结论）：
+
+```bash
+grep -ao 'stream load started for _0_[a-z0-9_]*' $TM | sort | uniq -c | sort -rn | head
+```
+
+⚠️ **单 TM 混跑多个作业时，label 里的表名不能归因到具体作业**（多个作业表名会重名）——
+只能当「route 有没有生效」的形态证据，归属判断要靠建表 SQL 所在的库名或 SchemaOperator 的归一化行。
+
+⚠️ **同一份日志里会混着历史作业的建表 SQL**，`uniq -c` 计数含旧运行。判断本次有没有落对，
+要先按时间戳/日志文件把本次运行的段落隔离出来（`sed -n '起,止p'` 或 `ls -t` 取当前在写的文件），
+否则会数进上一次的 `public.<表>` 而误判「还在错」。
+
+**改 route 后必须 cancel + 重新提交才生效**（route 是提交期解析的），改完不能只看文件。
+
+### ⚠️ 自研 sink 可能**根本不消费 route**：库名恒取源端 schemaName
+
+上面 §0.1 把「三段写法没匹配上」当成了 route 失效的一种。**但在用 `type: doris-tolerant`（SPI 自研 jar）时，
+route 写对也可能完全不起作用** —— 这一层要单独判，不要和「正则没匹配上」混在一起调。
+
+实测：9 张表逐一写成**显式精确映射**（`public.<表>` → `ods_easynode_fat.<表>`，无任何变量、无正则），
+建表 SQL 仍全部落在 `` `public`.`<表>` ``。把几种写法全试过一遍（两段 / 三段 / 显式 9 条）都落 `public`，
+说明**不是匹配问题，是这条 sink 压根没读 route 结果**。
+
+判据在自研 jar 的类里，读字符串常量即可确认：
+
+```bash
+python3 - <<'PY'
+import zipfile,re
+z=zipfile.ZipFile('/opt/native/flink-cdc-<ver>-1.20/lib/flink-cdc-doris-tolerant.jar')
+for n in ('io/cregis/cdc/DorisMetadataApplier.class',):
+    b=z.read(n)
+    print([s.decode() for s in re.findall(rb'[ -~]{5,60}',b) if b'SchemaName' in s or b'Database' in s])
+PY
+```
+
+出现 `getSchemaName` / `getTableName` / `setDatabase` 这组名字 = **sink 是拿源端 tableId 的 schemaName 当 Doris 库名**，
+PG 源的 schemaName 就是 `public`，于是无论 route 怎么写都落 `public` 库。
+
+**处置方向（交编码侧，不是运维侧能改的）**：验收「sink 是否消费 route」这条，只能靠建表 SQL 判据；
+确认不消费后，要么改 sink 让它读 route 结果，要么放弃 route、改由建表 SQL 直接写目标库名。
+**别再反复改 route 写法** —— 已经试过通配/两段/三段/显式全排列，无效。
+
+### ⚠️ 提交期硬门槛：`PgNumericLookup` 抛 `DuplicateKeyException` 时 config 怎么改都过不去
+
+**在用带 `PG_EXACT` UDF 的自研 jar 时，route/transform 的任何调整都可能被提交阶段的崩溃整体挡掉。**
+判别特征：进程 `exit=1`、**作业根本没提交上去**（`/jobs/overview` 里查不到新 jid），栈顶固定是：
+
+```
+Exception in thread "main" java.lang.IllegalStateException:
+  Cannot read PostgreSQL numeric metadata from CDC pipeline: DuplicateKeyException
+  at io.cregis.cdc.PgNumericLookup.discover(PgNumericLookup.java:69)
+  at io.cregis.cdc.TolerantDorisDataSinkFactory.createDataSink(TolerantDorisDataSinkFactory.java:40)
+  at ...FlinkPipelineComposer.translate(...) → CliExecutor.deployWithComposer → CliFrontend.main
+```
+
+链路发生在 **CLI 翻译配置阶段**（`FlinkPipelineComposer.translate`），与源库数据、与作业运行时都无关。
+`PgNumericLookup` 是配合 `PG_EXACT` 新增的类，做的事是查 `information_schema.columns` 拿 numeric 精度/scale
+再回读 pipeline 的 `sink-table` / `tables`；它的字符串常量里有
+`'No unique local CDC CLI pipeline file; retaining declared numeric types'`、`'Unsupported CDC table selection or mapping'`。
+
+**先自己排除一件事**：把它的 SQL 在 PG 上手工跑一遍，确认源库返回**没有重复行**——
+若源库本身无重复，就证明 `DuplicateKeyException` 来自它自己的 Map 构造，**不是源库脏数据**，
+别再往源库方向查（这一步能省掉一整轮排查）。
+
+⚠️ 这个异常**没有 `Caused by:` 链**，光看栈读不出具体哪两个 key 撞了；`PgNumericLookup.java:69` 那行
+落在当前 jar 的行号区间内也证实跑的就是这一版。
+**结论只能给到「该类有 bug，属应用侧」，不要试图用改 yml 绕过去** ——
+实测在 route 通配 / 三段 / 显式 9 条三种形态下都在同一行崩，说明触发条件不在 route 写法上。
+
+
+## 2. `tables` 正则：不要用 python `re` 静态推断，要读日志里的解析结果
 
 用 `re.fullmatch` 拿 yml 原文去匹表名会得到「只能匹配 `ubs_a.b` 这种单字符库名」的错误结论——因为漏了第 0 节的点号替换。**正确姿势是读日志里那行解析结果**：
 
@@ -106,6 +224,65 @@ python3 -c "import yaml;d=yaml.safe_load(open('<yml>'));print(d.get('route'))"
 ```
 
 输出 `None` 或 `[{'source-table': ...}]` 缺 `sink-table` 就是错的。
+
+## 0.1 PG 源：`tableId` 是「库.模式.表」三段，route 必须带库名前缀
+
+上面第 0 节的点号语义是 **MySQL** 源的（两段：库.表）。**PostgreSQL 源多一层 schema，`tableId` 是 `库.模式.表` 三段**，
+所以 route 的通配写法也不同：
+
+```yaml
+# PG 源（如 easynode 库）—— 正确：带上库名前缀
+route:
+  - source-table: easynode.public.\.*        # 匹配 <库>.public.<表>
+    sink-table: ods_fat.easynode_$2           # $1=库 $2=模式 $3=表，按 Capture 顺序取
+
+# ✗ 错：只写 public.\.* —— 少库名前缀
+#   后果：所有表被映射到同一张目标表（实测全指向 public.coin），
+#   SchemaCoordinator 随后 startSchemaChangesEvolve 失败 → failJob
+```
+
+**PG 源的 route 写法存在版本/环境差异，不要照抄任何一段就信 —— 用下面第 0.2 节的建表 SQL 判据实测。**
+
+两种写法都见过，且**哪层能匹配取决于 CDC 解析出的 `tableId` 到底是几段**：
+
+```yaml
+# 写法 A：带库名前缀（三段）
+route:
+  - source-table: easynode.public.\.*        # 期望匹配 <库>.<模式>.<表>
+    sink-table: ods_fat.easynode_$2
+
+# 写法 B：只写模式+表（两段）
+route:
+  - source-table: public.\.*                 # 期望匹配 <模式>.<表>
+    sink-table: ods_fat.easynode_<>
+```
+
+**关键事实：同一个 PG 源，日志里 CDC 内部的 `tableId` 打印出来是 `public.<表>`（两段，不含库名）**，
+例如 `CreateTableEvent{tableId=public.coin}`。`tables` 段必须写三段（`easynode.public.<表>`，PG connector 要求），
+但 **route 的 `source-table` 匹配的是解析后的 `tableId`，两者层数不一定一致**。
+
+⚠️ **实测过的一种失败**：`source-table: easynode.public.\.*`（三段）在该环境**完全没匹配上** →
+route 落空 → 走默认路由 → 建表 SQL 变成 `` CREATE TABLE IF NOT EXISTS `public`.`<表>` ``
+（写进 Doris 的 `public` 库，而不是目标库）。这个静默失败**在 3.6.0 和 3.7.0 上都存在**，
+且从 3.6.0 时代就有 —— 任务照常 RUNNING、零报错，只是数据全落错库。
+
+**所以：不要凭「三段才对 / 两段才对」下结论，按 §0.2 实测。** 层数记错就是把整库数据写到错库，且毫无报错。
+
+另外 **`$1_$2` 的编号是按从左到右的捕获组排的**，PG 三段下 `$2` 是 schema 而不是表名 ——
+目标表名要把表名那一段用对，必要时写死具体表名（见第 5.3 节「名字不一致时照抄用户目标名」）。
+
+对比 3.6.0 里同类 PG 源的可用写法（`yml/fat/easynode-pg-to-doris.yml` 的 `easynode.public.\.*`）能最快对齐形态。
+
+### 改反斜杠数量的坑（python 重写时）
+
+用 `str.replace` 批量改 route 的反斜杠会**把反斜杠翻倍**（`\\.` 变成 `\\\\`），YAML 不报错但匹配不到表。
+用 `re.sub` 按行重写再 `cat -A` 核对：
+
+```python
+import re
+s = re.sub(r"^  - source-table: .*$", "  - source-table: <库>.public.\\\\.*", s, flags=re.M)
+# 写回后 cat -A 目标行，确认是恰好的两个反斜杠字节（不是四个）
+```
 
 ## 4. 多环境共用一个 Doris：靠 route 区分，不靠 fenodes
 

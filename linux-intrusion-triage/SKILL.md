@@ -5,6 +5,10 @@ description: Use when checking a host for signs of intrusion (入侵排查).
 
 # Linux Intrusion Triage (入侵排查)
 
+## When to Use
+
+用于 Linux 主机疑似失陷、应用层异常执行、恶意规则持久化及处置后复查。服务异常与安全告警同时出现时并行核对两条证据链。
+
 Read-only compromise assessment of a Linux host. The deliverable is a **verdict backed by an evidence chain**, not a list of commands you ran. Every "异常" you report must either be explained (with the mechanism) or escalated with a concrete next command — an unexplained anomaly is an unfinished job.
 
 两种采集方式，产物完全相同（`report.html` 网页版 + `report.txt` 14 段 / `summary.txt` / `samples.tgz` / `samples_manifest.txt`）：
@@ -20,12 +24,12 @@ Read-only compromise assessment of a Linux host. The deliverable is a **verdict 
 
 ## 铁律
 
-1. **Only read.** No `rm`, no `chmod`, no service restarts, no config edits during triage. Collection scripts may `grep`/`find`/`stat`/`ps`/`ss` and nothing else.
+1. **生产排查默认只读，优先保持服务可用。** 分开确认取证、封禁、停服、数据变更的授权范围。隔离前说明具体实例及业务影响，不能仅凭相同 JAR 把新实例算入已授权停服范围。用户要求不停服时立即停止后续停机、重启、杀进程和等效断流操作，即便此前授权过隔离。保留已运行实例，已停实例不擅自拉起。发现并行操作或 PID 变化先复核 `pm2 ls`、`ps -p "$pid" -o user,lstart,comm`、`ss -lntp` 和启动日志，不循环强停。分开报告进程在线、端口监听和业务就绪。涉及支付审批时，优先提出经授权的定向限制，禁止绕过审批或风控放行。
 2. **Say "未发现入侵" only after the passive checks pass**, and list which checks passed — a bare "没问题" from an intrusion check is worthless to the user.
 3. **Before creating any file on the host, check whether it is your own leftover.** Collections run from earlier sessions leave `/tmp/*.sh`, `/tmp/chec*.sh`, `/tmp/m1.sh` etc. Grep them for write/exfil primitives (`curl|wget|nc|base64|chmod|authorized_keys|crontab|> /|useradd`) — empty output means they are triage leftovers, and you must say so rather than reporting them as implants.
 4. **时间窗纪律：任何 CRITICAL 必须有窗口内的时间戳。** 按 mtime 过滤后再判级——一份 2024 年的扫描残留和今天植入的后门，在 `grep -rl` 眼里长得一模一样。窗口外的同特征文件只计数、降级为 INFO，不进取证包（否则 400 条上限会被历史垃圾占满，真样本反而漏采）。
-5. **区分「探测型载荷」和「执行型代码」，这决定定性。** `oastify/interactsh/burpcollaborator` 命中的文件默认只证明「有人试过」，不证明「进来了」。必须再单独统计 webshell 代码（`Runtime.getRuntime().exec` / `<%@ page` / `eval($_POST`）和反弹 shell（`/dev/tcp/`、`bash -i >&`、`nc -e`）的数量：两者皆为 0 才能判「扫描/渗透测试遗留」，任一非 0 立即按真实入侵升级。细节见判读表。
-6. **文件名不是定性依据，`POC-*` / `MARKER_*` / `*-poc` 这类「看起来像测试标记」的名字两头都骗人。** 真实攻击者同样会用这种命名（伪装成别人家的演练来拖延处置），自家演练也会留下真实外联。定性只认三样：载荷是不是执行型（铁律 5）、有没有向外部域名/IP 外联、有没有数据被打包下载。任一成立即按真实入侵处置，哪怕文件名里写着 POC；三者全无才可在报告里写「疑似扫描/演练遗留」，并且**把结论交给用户确认，不自行清理**。
+5. **区分「探测型载荷」和「执行型代码」，这决定定性。** `oastify/interactsh/burpcollaborator` 命中的文件默认只证明「有人试过」，不证明「进来了」。必须再单独统计 webshell 代码（`Runtime.getRuntime().exec` / `<%@ page` / `eval($_POST`）和反弹 shell（`/dev/tcp/`、`bash -i >&`、`nc -e`）的数量：命中后立即升级调查，先区分日志中的提交文本与实际落地代码。两项都为零仍需排查应用内执行。细节见判读表。
+6. **文件名不是定性依据，`POC-*` / `MARKER_*` / `*-poc` 这类「看起来像测试标记」的名字两头都骗人。** 真实攻击者同样会用这种命名（伪装成别人家的演练来拖延处置），自家演练也会留下真实外联。按载荷所在位置、异常进程及调用链、关联的非预期网络行为和数据访问分别判定。只有提交文本或普通业务外联时不能断言已失陷。报告证据缺口，不自行清理。
 
 ## Procedure
 
@@ -141,6 +145,11 @@ A fingerprint matching a key you hold locally means the entry is **your own oper
 4. **汇总交给代码**：解析每台 `report.txt` 的 `### SECTION:` 切段，只打印含 ⚠ 的行做横向对比，别用眼睛扫七份报告。
 5. **分层结论**：`已失陷`（有执行回显 / 凭据抓取 / 持久化落地物）> `被探测`（只有上传探测文件、无持久化）> `干净`（无落地物，只有暴露面）。同一批次三种都会同时出现，别因为一台失陷就把整批写成失陷。
 6. **横向必查**：全批次 IP 的常见管理端口外部可达性（§6 的 `nc -G 3 -z -v`），以及同一 IOC 是否出现在多台——同特征多机命中意味着横向移动，攻击窗口要按最早那台算。
+7. **每份报告的 CRITICAL 先自证一遍「不是我自己」再下判定。** 三个固定自指形态：`tee $OUT/report.txt` 进程、`$OUT.log`（内含脚本自己的 IOC 正则 banner）、父进程是 `containerd-shim` 的 `sh -c` 业务启动脚本。逐条判据、以及「收紧 report 目录不排除历次输出会被当成新载荷」的打包口径见 `references/fleet-multi-host.md` §7。收尾删净 `/tmp/ops-triage-<date>*` 自己的产物，否则下一轮 IOC 扫描会把它们原样报成植入。
+
+## 应用服务入侵检查（主机扫描零命中也要做）
+
+收尾前按服务、端口和时间窗核对应用异常日志、访问日志与进程树。主机扫描可能漏掉由业务数据触发的执行。只抽查日志尾部时写明覆盖范围。区分请求尝试、表达式求值、命令执行、文件读取和数据外传，逐项标注证据。用户问「执行了哪些命令」时，先列有进程或审计证据的动作，再列仅出现在请求或异常日志中的动作。按请求追踪 ID 去重，命中行数只算日志行，读取上限只算参数，分别核实实际执行次数与传输字节数。用户问查哪些表时，先核对业务源码、部署包与实际库结构，再按优先级给出表、字段、关联键及只读查询，明确哪些实际执行过。用户准备清除业务数据时，先交付候选记录、关联实例、禁用和删除的业务副作用及恢复范围。只读核查阶段不改数据，不向可疑接收端发起连接，避免污染出站证据。Java 线程阻塞、入口归因和持久化规则回溯见 `references/app-layer-injection.md`。
 
 ## 无法登录目标机时：离线模拟验证
 
@@ -167,7 +176,7 @@ Details and the full table: `references/benign-vs-malicious-signals.md`. The thr
 
 - **One pid flooding tens of thousands of `error: no more sessions` lines is an SSH multiplexing client, not an attack.** Verify: the pid is the *only* pid producing that message; the first and last timestamps bracket exactly one session's `session opened`/`session closed` pair (`sshd[<pid>]`); the live `/var/log/secure` currently has 0 such lines; the count in the rotated file dates from a single long-lived connection. Mechanism: a VS Code Remote-SSH / Gateway-style client opens more channels than `MaxSessions` allows and sshd logs an error per rejected channel. Say "日志噪音" and name the client.
 - **Thousands of `Failed password` from one IP with zero `Accepted` from it is scanning, not compromise.** Report the accepted-login table separately from the failure counts; brute force only matters when it lands an `Accepted`.
-- **An `Accepted` login from the office egress IP attributed to `root` is the运维 conversation itself.** Map every accepted source IP to a known operator before treating repeated logins as suspicious.
+- **办公出口和公钥指纹只能佐证登录来源。** 用当前 `SSH_CONNECTION` 的源端口、时间及 sshd 会话记录区分本次操作。共享出口、相同公钥或相邻 sudo 记录无法独立证明操作者身份。
 
 ## 处置阶段（用户明确说「清掉」之后才进入）
 
@@ -180,14 +189,14 @@ Details and the full table: `references/benign-vs-malicious-signals.md`. The thr
 3. **不要停用系统服务。** 只删恶意条目、保留系统条目：`logrotate`/`sysstat`/`e2scrub` 依赖 cron，`systemctl stop cron` 是过度处置，等于给机器留一个「重启后不轮转日志」的新故障。拿快照目录做白名单基准——遍历 `$EV/cron/*`，跳过系统项，其余才进清单。
 4. **按名字模式全盘跑一遍，再复查一遍。** 路径穿越能写到 web 根以外任何位置（`/web /opt /home /srv /var/www /usr/local /etc /root` 都可能命中），只清上传目录会反复「复活」。用 `-xdev` + 明确根目录列表，不要裸全盘 `grep -rl`（必超时）。
 5. **复查要给数字，不给形容词**：恶意进程 0、异常监听端口 0、`/etc/cron.d` 只剩系统文件、窗口内 webshell 后缀文件 0、`/etc/ld.so.preload` 不存在、`authorized_keys` 只有已知 key、业务进程数与本地探活 HTTP 码。
-6. **必须回答「攻击是否仍在进行」**：看 nginx access log 最后一条时间戳（`grep -a` 取）。还在打就先 `conf.d/00-block-attackers.conf` 里 `deny <ip>;` + `nginx -t && nginx -s reload`，并在汇报第一行写明。封 IP 只是止血，入口（上传穿越 / actuator 未授权 / 中间件控制台）不修，换 IP 就能再进来——汇报里要把「已止血」和「已修复」分开写。
+6. **必须回答「攻击是否仍在进行」**：分别核对最后一次可疑请求、实际执行及外联时间，注明观察截止点。阻塞请求可能延迟记日志，单次无连接不能证明攻击停止。确认可信入口、影响和授权后才能封禁，回读实际生效规则并注明是否持久化。封 IP 只是止血，入口（上传穿越 / actuator 未授权 / 中间件控制台）不修，换 IP 就能再进来——汇报里要把「已止血」和「已修复」分开写。
 7. **删完账号别急着收工，会话层凭据要单独吊销。** 删库里的用户、改口令、删接口都不会让已签发的 token 失效：token 存在 redis / oauth2 表里，TTL 未到就照样能调业务接口，用户的现象是「接口都删了怎么还能用」。查法与吊销清单见 `references/session-token-revocation.md`；验收必须用旧 token 重放一次拿到 401，而不是报「已删 N 个 key」。
 
 多根目录清单、manifest 脚本骨架、误伤防护、封堵生效性验证见 `references/containment-blocking.md`；`/tmp`·`/dev/shm` 残留（攻击者私钥、自写 DB 客户端、探测输出）的快照→清单→删→复查四步模板与判读表见 `references/tmp-residue-cleanup.md`（同文件的 §5 覆盖「清掉自己历次排查留下的脚本」：plan/apply 两段式现成脚本 `scripts/ops-triage-cleanup.sh`、报告先归档、root 文件需 sudo、大目录先 `du -sh` 复核）。
 
 ## Pitfalls
 
-- **On this Mac, SSH to fleet hosts needs `-o BindInterface=en1`.** The machine is dual-homed (en1 = internal 192.168.x); with the default route on the other interface, a plain `ssh` to some hosts is accepted then dropped with `Connection closed by <ip> port 22`, which looks exactly like a host-side firewall. If a connection that worked minutes ago closes instantly, retry with `BindInterface=en1` before diagnosing the remote side. Also pass `-o BatchMode=yes -o StrictHostKeyChecking=no -o ConnectTimeout=12`.
+- **On this Mac, SSH to fleet hosts needs `-o BindInterface=en1`.** The machine is dual-homed (en1 = internal 192.168.x); with the default route on the other interface, a plain `ssh` to some hosts is accepted then dropped with `Connection closed by <ip> port 22`, which looks exactly like a host-side firewall. If a connection that worked minutes ago closes instantly, retry with `BindInterface=en1` before diagnosing the remote side. For key authentication use `-o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=12`. Verify changed host keys independently before reconnecting.
 - **`ssh_exec.py`/remote calls have a 30s ceiling — split compound collections.** Pipe a script (`ssh … 'bash -s' < script.sh`) instead of a long one-liner chain; one script per phase, and keep each phase's grep bounded. A single giant script times out and loses everything with it.
 - **Do not report `/tmp/*.sh` as implants without the provenance grep.** Their names (`chec.sh`, `k1.sh`, `m9.sh`) look like attacker staging but are the previous triage session's own scripts.
 - **自己上传的脚本一律用 `ops-triage-<YYYYMMDD>-<用途>.sh` 命名，禁止 `ioc2.sh` / `hunt*` / `nb.sh` / `nssh` / `o_1280297` 这类名字。** 攻击风格或裸名字的脚本在下一轮排查里就是误报源，也会让用户怀疑「是不是被入侵了」。采集输出目录用 `/tmp/ops-triage-<date>-out/`；不留 0 字节半成品；一次性脚本用完即删，需要保留的放 `/root/evidence-<date>/`。验收口径：`ls /tmp` 时每条都能从文件名看出「运维排查、哪天生成」。
@@ -211,7 +220,7 @@ Details and the full table: `references/benign-vs-malicious-signals.md`. The thr
 - **`grep` 在 nginx access log 上会返回 `Binary file … matches` 而不是匹配行。** 日志里混进过乱码后，`grep -E '<ip>'` 只给你这一行、拿不到时间戳，看起来像「攻击停了」或「日志坏了」。用 `grep -a`；统计条数用 `grep -ac`。
 - **「清完之后进程又自己起来了」先别认定还有漏掉的持久化。** 拉起它的可能是你刚刚还原过的现场（处置中途恢复过就一定会发生），也可能是 `/etc/`、`/usr/local/` 下另一份同名载荷。判据：`ps -o lstart` 的启动时间对上你上一步操作的时间点，以及 `ls -d /opt/<name>` 是否真的重新出现在磁盘上。两样都空 = 是你自己的动作，不要去追不存在的后门。
 - **处置后业务目录可能被攻击者「顺手」铺了一层。** 路径穿越的可写面包含 web 根以外的 `dist/`、`nginx/html/`、各站点目录，清理只覆盖应用 `storage/` 时会留下一地 `i<id>p.txt` 之类回显文件。验收口径是「按名字模式在全部 web 根下 `-xdev` 扫完为空」，不是「应用目录为空」。
-- **「攻击是否已停止」按最后一个攻击特征文件的 mtime 判，不按当日总命中数。** 执行器日志里 `uid=0(root)` 命中 46 个文件看着像一直在打，实际全落在 08:09→09:53 一个窗口，之后为 0。做法：命中文件按 mtime `sort | cut -c1-16 | uniq -c`，再单独算「指定时刻之后新增」的条数，两个数字一起报。
+- **把文件 mtime 当作落地物时间线的线索。** 按时间聚合命中并单独统计截止点之后的新增量。分别对照最新可疑请求、进程启动和出站事件，注明观测截止点。日志延迟、轮转和文件时间变更都可能留下盲区。
 - **执行器端口白名单要覆盖该应用的所有监听端口，不能只盖主端口。** 同一个 XXL-JOB 执行器 jar 常同时监听业务端口和 `-Dserver.port` 指定的备用端口（实测 `ubs-job-server.jar` 同时听 `12000` 与 `8700`，两个端口的 `/idleBeat` 都返回 200）。只给 12000 做入向白名单时，`8700` 就是完整的绕过通道。验证方法：`for p in $(ss -ltn | grep -oE ':[0-9]+' | tr -d :); do echo "$p guard=$(iptables -S INPUT | grep -c -- "--dport $p .*DROP")"; done`，把每个 `guard=0` 但 `/idleBeat` 返回 200 的端口都补上规则。
 - **清理脚本自己的备份目录会被下一轮扫描当成新载荷。** 归档路径 `/root/incident_glueclean_*/gluesource/` 里的文件名和结构跟真实载荷目录一模一样，`find -type d -name gluesource` 必然命中，`head -c 60` 看到的就是自己写的 `echo PROBE_*`。判据：路径含 `incident_`，且内容是自己打 RCE 探测时用的那行。删掉归档副本并重扫，不要把备份目录报成「还有残留」。
 - **`find / -xdev -type d -name gluesource` 在客户端会超时，且不必全盘。** 用 `find /web /udun /opt /var /root -xdev -name gluesource`；实测目录落在 `<app>/applogs|logs/xxl-job/<app>/<port>/gluesource`，`null` 作为 appname 是正常现象（执行器没配 appname）。清空后目录存在但 `ls | wc -l` = 0，这是正确状态，不是「清理失败」。

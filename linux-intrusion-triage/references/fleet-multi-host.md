@@ -13,6 +13,13 @@ ssh -i $KEY -o IdentitiesOnly=yes -o StrictHostKeyChecking=no \
 
 冒烟失败的机器单独记录，不要混进「干净」里。
 
+**整队都是密码认证（CMDB 里 `auth_method=password`，无 key）时**，冒烟阶段的 `Permission denied` 极可能是
+CMDB 密码列存的是**未解析的字面量 `{{SECRET_xxx}}`**，而不是机器/口令本身有问题 ——
+这种失败是**整签发整齐齐全灭**的形态。先把这一条排掉再逐台排查，做法见 `ssh-ops-mcp` 技能里
+「CMDB 密码列存的是字面量占位符」一节（`.pw/` 桥接：shell 逐字写 600 文件、Python 从文件读）。
+另：批量并发跑时个别台会 `Permission denied, please try again.`，**串行重试即恢复**属于认证限流，
+不是口令错，不要把这台写成「连不上」而漏出排查范围。
+
 ## 1. 轻量 IOC 扫描（几分钟，先出方向）
 
 写成 `iocscan.sh` 上传执行，一次覆盖：IOC 进程名（`notice*`/`gluesource`/`kdevtmpfsi`/`xmrig`/`kinsing`/`/tmp/[a-z0-9]{6,}`）、`/tmp`·`/var/tmp`·`/dev/shm`·`/opt`·`/web`·`/root`·`/usr/local/bin` 的可疑文件名、`/etc/cron.d` 与 `crontab -l`、`ss -tlnp` 非本地监听、`ss -tnp state established` 对端聚合、已知 C2 IP 直匹配、`/etc/passwd` UID 0 与关键文件 mtime。
@@ -94,6 +101,25 @@ iptables -t filter -S INPUT | tail -3                    # 规则是否真的在
 
 一个主机上只保留一套策略引擎。手工加在 INPUT 的白名单/DROP 规则，会被声明式脚本下一次 `start` 全量清掉——所以「哪个 unit 谁写规则」要在同一台机器上查清（`ls /etc/systemd/system/*.service` + `grep -cE 'iptables|nft' <每个 ExecStart 脚本>`），再决定保留哪个、disable 哪个。多台机器共享同一个策略（同 md5 的 `netguard.sh`）是正常成熟形态，不是横向植入；没见过的脚本先 `head -30` 看有没有中文注释+白名单变量，别当 RCE。
 
-## 7. 收尾
+## 7. 报告里的 CRITICAL 永远先过一遍「这是不是我自己」
+
+每次跑完 `hunt-linux.sh`，摘要里的 CRITICAL 几乎**全部是本次排查自己产生的**，不是植入。三个固定形态，逐条对上就能一个不剩地排除：
+
+- **[CRITICAL] 进程从 /tmp · /dev/shm · /var/tmp 运行** → 命中行里是 `tee .../report.txt`（脚本用 `tee` 同时落盘，进程自身在跑）。**判据：命中进程名是 `tee`、target 是本轮 `$OUT/report.txt`。**
+- **[CRITICAL] 时间窗内存在 OOB 回连载荷** → 命中文件是本轮的 `$OUT.log`（脚本 stdout 日志里含自己的 IOC 正则示例，如 `oast.live`、`/dev/tcp/`），不是样本目录里的落地物。**判据：路径是本轮 `--out` 的 `.log`，且内容 head 有 `LINUX HOST INTRUSION TRIAGE` banner。**
+- **[WARN] shell -c 派生进程** → 命中行的父进程（`/proc/<pid>/stat` 第 4 字段）是 `containerd-shim-runc-v2`，就是容器里的业务 java / node_exporter 启动脚本；`/bin/bash /home/admin/app.sh` 这类自写启动脚本同理。**判据：看父进程，不看命令本身。**
+
+自己造的两个陷阱要主动规避：
+
+1. **同名作证据目录会污染下一轮**：`report.html|report.txt|summary.txt|samples_manifest.txt|*.log` 及 `$OUT/` 目录只排除「本轮的」不够——历次输出目录名不同，必须按「是不是本工具的产物」判（文件名命中上述模式，或所在目录同时有 `samples_manifest.txt` / `report.txt`+`report.html`，或 head 120KB 内含 `### SECTION:` banner）。打包与清单逻辑复用同一判定函数。
+2. **收尾必须删干净自己的产物**，否则下一轮 IOC 扫描会把它们原样报成植入：`rm -rf /tmp/ops-triage-<date>-out /tmp/ops-triage-<date>-out.log /tmp/ops-triage-<date>-hunt-linux.sh`。验收口径：`ls /tmp/ops-triage-<date>*` 为空。
+
+排除完后，报告里才能写「CRITICAL 计数 N，其中 N-1 条为本次排查自身产物，真实 N' 条」。**不要因为「反正都是误报」就不列**——用户需要看到你逐条排除过，而不是一句「没问题」。
+
+另有两个非自身、但同样常见的 WARN，判读见 `references/false-positive-checklist.md`：`nginx error.log/frontend log 命中 jndi` 与 `actuator 路径扫描`——**这两个通常是暴露面（被扫描）而不是入侵**，判据是：jndi payload 只出现在 Referer/UA/参数里、`/actuator/..;/env` 那类返回 200 多为 SPA/网关兜底而非真泄露、后端 web 无 `.jsp/.php` 新增落地物、无 webshell 代码。**不要因为 access log 全绿就判定「干净」，也不要因为看到 jndi 就判定「失陷」**——两者都要在报告里给出「被探测 / 无成功利用」的分层结论。
+
+## 8. 收尾
 
 远端 `/tmp/hunt2.sh`、`/tmp/ir2*`、`/tmp/d*.sh` 是排查残留，下轮排查时按铁律 3 认自己人；需要的话一并清理，但**取证快照目录永不删**。
+
+⚠️ **用 Python subprocess 驱动 ssh 时，远端命令里的 `$OUT`/`$(...)` 会被本地 shell 吃掉**：写成 `[... f'{user}@{host}', 'bash -lc', 'OUT=/tmp/x; rm -rf $OUT; ...']` 这种 argv 列表传参时，若命令串里带 `$` 变量，先被本地 shell 展开成空串（报 `rm: missing operand`），再看远端报 `command not found`。**症状是「STARTED 打出来了但脚本没跑/报 rm missing operand」**——把远端整段包进 `bash -c '...'` 单引号，或干脆写成不含变量的固定字符串 + 上传一份脚本由它自己解析路径。不要怪机器。
