@@ -11,6 +11,7 @@
     "type": "git",
     "ref": "https://github.com/ant-design/antd-skill",
     "subpath": "skills\\ant-design",
-    "branch": null
+    "branch": null,
+    "revision": "e65d2d3da9a2a129885131f5aeffe2c9037f83cb"
   }
 }
