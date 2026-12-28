@@ -11,7 +11,6 @@
     "type": "skillssh",
     "ref": "github/awesome-copilot/git-commit",
     "subpath": "skills/git-commit",
-    "branch": null,
-    "revision": "72b50b3a8e3730d0d4f715cb8202740894414f74"
+    "branch": null
   }
 }
