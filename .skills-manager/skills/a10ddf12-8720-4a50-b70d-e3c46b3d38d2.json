@@ -9,7 +9,6 @@
     "type": "git",
     "ref": "https://github.com/AntGroupDesign/Ant-Design-Skill",
     "subpath": "ant-design-skill",
-    "branch": null,
-    "revision": "a79207836fa1e29b442cd3e88320b94e2a094da9"
+    "branch": null
   }
 }
