@@ -9,6 +9,7 @@
     "type": "skillssh",
     "ref": "citrolabs/ego-lite/ego-browser",
     "subpath": "skills/ego-browser",
-    "branch": null
+    "branch": null,
+    "revision": "98d33c9de9d3a3d5dcfe1fe9cea64c8cf0feb29f"
   }
 }
