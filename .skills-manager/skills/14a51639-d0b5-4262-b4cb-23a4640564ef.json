@@ -8,8 +8,8 @@
   "source": {
     "type": "skillssh",
     "ref": "citrolabs/ego-lite/ego-browser",
-    "subpath": "skills\\ego-browser",
+    "subpath": "skills/ego-browser",
     "branch": null,
-    "revision": "56589ea8b98fd3b17a5d2316bfd8ff7b803d3293"
+    "revision": "98d33c9de9d3a3d5dcfe1fe9cea64c8cf0feb29f"
   }
 }
