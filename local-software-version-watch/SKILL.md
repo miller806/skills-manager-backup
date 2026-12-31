@@ -55,7 +55,15 @@ python3 software_watch.py status    # 看清单现状
 另一件事别混：**Lark Auth 授权健康检查**（`3c0ad9e23b58`，`check_lark_auth.py`，每 12h）是 refresh_token 7 天滚动续期，
 过期需人工扫码，高频且独立，**不要**合进版本巡检。
 
-## policy 语义（关键设计）
+## 当前自动升级策略
+
+每天 10:00 巡检自动更新已接入升级链路的条目，允许跨大版本。Docker Desktop 在本轮最后通过官方更新器升级，先记录在跑的容器，更新后先等巡检 PG 就绪，再启动缺失的容器并检查健康状态，核对引擎版本后重新连接数据库写结果。Caddy 通过管理端点与容器版本复核。`agent-reach` 和自建 PostgreSQL 容器目前没有接入可用升级源及迁移脚本。
+
+## 当前自动升级策略
+
+每天 10:00 巡检自动更新已接入升级链路的条目，允许跨大版本。Docker Desktop 在本轮最后使用官方更新器，记录在跑的容器，重启后先恢复巡检 PG，再恢复原有容器并核对健康状态和引擎版本。Caddy 复核管理端点和容器版本。缺少可用更新源或迁移路径的条目保留现有策略。
+
+## policy 语义（历史策略与实现参考）（历史策略与实现参考）
 
 - `auto`：自动升级。默认只给 CLI 工具（gh/htop/tmux/qshell 等）和 npm 全局包。
 - `notify`：只报告。默认给运行时与大依赖（node、postgresql@16、ffmpeg、pipx、npm、python）+ 所有 cask（GUI 应用）。**`npm` 本身保持 notify**：11.x→12.x 是运行时大版本，各 profile 全靠它。
