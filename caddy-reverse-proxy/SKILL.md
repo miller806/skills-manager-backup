@@ -9,7 +9,9 @@ description: Use when adding/fixing a site on the local Caddy proxy.
 Caddy 只监听 `:8443`（+ `:80` 本地跳转），按 `/<前缀>/*` 把请求转给本机各后端容器。
 新增一个后端服务 = 在 `:8443` 块里加一段路由 + validate + reload，不重启容器、不申请证书。
 
-## 当前架构（apple806.cc:555 入口已废弃）
+## 路径分流架构
+
+维护前用 `tailscale serve status --json` 核对监听和 `AllowFunnel`。下图描述 Funnel 启用时的链路，实际访问范围以回读为准。迁出路径分流时，加载 `tailscale-service-exposure` 并按其中的共享反代迁移清单执行。
 
 ```
 浏览器 → https://miller-mini.tail69f0ce.ts.net/<前缀>   (tailscale funnel 终结 TLS)
