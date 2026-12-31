@@ -44,7 +44,7 @@ python3 software_watch.py status    # 看清单现状
 
 - **check**：版本和 skills 都取 `lark-cli update --check --json` 的 `current_version` / `latest_version` / `skills_status`，不用 npm registry 的值。
   `skills_status.in_sync == false` 时把该条目塞进 outdated（`note="skills X 未同步"`）——即使版本号相同也要升级，否则永远修不好。
-- **upgrade**：命令换成 `<LARK_BIN> update`（不是 `npm install -g`），它会连 28 个 skill 一起同步。
+- **upgrade**：用 `<LARK_BIN> update` 同步 CLI 和 Skills，并传 `npm_self_env()`，让 Homebrew 的 node/npm 优先。即使用绝对路径调用 lark-cli，它启动的 npm 仍然依赖 PATH；CLI 版本原地不动但 Skills 已更新时，用 `PATH=/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin /opt/homebrew/bin/lark-cli update --json` 复核升级路径，再跑 `update --check --json`。
 - **复核**：`update` 的退出码为 0 **不代表** skills 真的同步了，升完必须再跑一次 `lark-cli update --check`；
   `in_sync != true` 或 `latest > current` 就判 `upgrade-failed`，并把复核结论写进 `last_status`。
   ⚠️ 复核失败时 `stderr` 往往是空的（update 输出的是 `✓ already up to date`），失败原因要取 `verify_msg`，别取 `err`。
