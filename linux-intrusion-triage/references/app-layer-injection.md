@@ -62,6 +62,12 @@ WHERE s.team_id = ?
 
 6. 生成处置候选清单前，按 `ACT_RU_EXECUTION.PROC_DEF_ID_` 关联每个命中的流程定义，用 `COUNT(DISTINCT PROC_INST_ID_)` 统计在途实例，避免多分支重复计数。关联业务订单，分别列出待审核和待签名影响。核对 `StrategyServiceImpl.open/remove`、`removeCache`、`historyDataBack` 和实体 `@TableLogic`。禁用可能驳回在途业务，逻辑删除可能保留引擎部署，直接改状态会绕过缓存和审计。逐项列出业务 ID、模型、部署、流程定义、候选原因及恢复所需快照，保留审计记录。
 
+## Nacos 外联与当前配置核查
+
+1. 从 `ss -Hntp` 锁定 PID、对端和状态。核对服务版本、上下文路径与访问权限。Derby 数据页、归档和历史日志中的地址只作线索，旧值可能仍留在磁盘。
+2. 在已授权的 Nacos v1 兼容接口上只读查询 `GET /nacos/v1/console/namespaces`，包括空 ID 的默认命名空间。逐空间查询 `GET /nacos/v1/cs/configs`，参数为 `search=accurate`、空 `dataId`、空 `group`、`tenant=<命名空间 ID>`、`pageNo` 从 1 开始、`pageSize=100`。按 `pagesAvailable` 翻页，每个空间按 `id` 去重并核对 `totalCount`。遇到权限限制、列表缺少正文或总数漂移时标记缺口。只在受控进程内匹配地址，报告仅保留命名空间、组、dataId、命中字段名和计数。
+3. 按 tenant、group、dataId 回查单项与发布历史。记录本次查询时间和来源，排除自己产生的 `pull` 和 `get` 日志。配置存在、客户端订阅、实际加载、发起连接和传输成功分别核证。检查业务客户端记录与独立流日志，避免把配置中心保存的回调地址直接归因于其 JVM 外联。对端归属未定时说明证据缺口。
+
 ## 5. 取证交接
 
 授权保存后使用 `umask 077` 和独立目录，记录来源、窗口、主机、进程、采集命令及截取范围。固定快照后生成 SHA-256 清单，校验传输前后每个文件和总数。校验仅证明副本一致。报告给出最后一次观测时间、已证实行为、未证实影响、业务状态与剩余风险。不要把一次快照描述成持续监控。

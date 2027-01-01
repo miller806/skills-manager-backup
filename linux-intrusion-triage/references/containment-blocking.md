@@ -2,6 +2,13 @@
 
 封 IP / 加 iptables / 改 nginx 之后**必须实测**。规则显示正常而流量照进，是这一阶段最常见的假象，判据全部来自真实探活与计数器。
 
+## 登录触发与可逆隔离
+
+1. 将 `payload` 设为已核实的程序绝对路径。用 `grep -rFl -- "$payload" /etc/bash_completion.d /etc/profile.d /etc/profile /etc/bashrc /etc/bash.bashrc` 反查引用，补查用户 `.bashrc`、`.bash_profile`、`.profile` 和自定义补全目录。保留读取错误。用 `grep -nE 'progcomp|bash_completion|BASH_COMPLETION_COMPAT_DIR' /etc/profile.d/bash_completion.sh /usr/share/bash-completion/bash_completion` 核对实际加载条件。禁止 source 可疑文件或启动交互 shell 验证。启动路径与历史执行分开取证。
+2. 对候选文件执行 `stat -c '%d %i %h %a %U %y %z %n' -- "$f"`、`sha256sum -- "$f"` 和 `rpm -qf "$f"` 或 `dpkg-query -S "$f"`。静态审阅完整内容，区分独立启动文件和含正常逻辑的共享脚本。无包归属和 ctime 均不能单独定性。
+3. 授权后保全副本、业务基线与原路径清单。在同一文件系统可信父目录下新建 root 专用 0700 隔离目录，按原相对路径分层。逐项重核哈希、设备号、inode、链接数和路径组件。出现符号链接、额外硬链接、内容变化或目标已存在时暂停该项。只对独立恶意文件执行 `mv -n -- "$src" "$dst"`，先隔离触发文件再隔离载荷。
+4. 新会话逐项核对 `test ! -e "$src" && test ! -L "$src"` 及目标哈希，`mv -n` 跳过冲突时也可能成功退出。核对清单总数、残留进程、启动引用及业务就绪。根路径 404 与之前一致只能说明响应未变。采集进程意外退出时记录退出状态，用 `/proc/<pid>/fd`、`cwd` 交叉检查，空输出不能当作零命中。
+
 ## 出站限制的只读验收
 
 先用 `iptables -S OUTPUT` 核实规则顺序、方向、地址例外和匹配范围。使用 net_cls 时，将 `net_cls.classid` 与规则值对齐，读取同目录 `cgroup.procs` 并核对 `/proc/<pid>/cgroup`。在两个带 `date -Is` 的采样点执行 `iptables -nvxL OUTPUT --line-numbers`，确认期间规则未重建或清零。记录同一规则的包数增量，结合 `ss -Hntp` 和独立流日志核对端点。共享规则计数包含重传，不能据此确定具体 PID、目的地址、连接次数或数据外传。前置 DROP 会使后续目的地址规则计数不涨。SYN-SENT 仅说明尝试连接，验收时不要主动连接可疑对端。
@@ -24,24 +31,9 @@ iptables -L DOCKER-USER -v -n            # 打几次后再看，计数器必须�
 
 非 docker 的原生监听才用 INPUT。写规则前先 `ss -lntp` 确认监听者是 `docker-proxy` 还是业务进程，再决定链。
 
-## 2. 持久化没有 netfilter-persistent 时用 systemd oneshot
+## 2. 不停服核对规则持久化
 
-Ubuntu 20.04 默认不带 `netfilter-persistent`。不要为这个装包，写一个 unit：
-
-```ini
-[Unit]
-Description=restore dns/port containment rules
-After=network-online.target docker.service
-Wants=network-online.target
-[Service]
-Type=oneshot
-RemainAfterExit=yes
-ExecStart=/sbin/iptables-restore /etc/iptables/rules.v4
-[Install]
-WantedBy=multi-user.target
-```
-
-`iptables-save > /etc/iptables/rules.v4` 之后再 `systemctl enable --now`。验收：`systemctl restart docker`（或重启机器）后规则仍在、计数器仍增长。只 `enable` 不重启验证等于没验。
+先用 `systemctl cat "$unit"` 和 `systemctl show "$unit" -p ActiveState -p UnitFileState -p After -p ExecStart` 核对实际恢复程序、规则路径及 Docker 启动顺序。对比受控保存的 `iptables-save` 输出和持久化配置，检查动态链是否可能被全量恢复覆盖。分开报告当前生效、持久化已配置、重启后实测。保业务期间不重启 Docker 或主机做验证，只在授权窗口复测。
 
 ## 3. 反代后面的管理端：location 正则不可信
 

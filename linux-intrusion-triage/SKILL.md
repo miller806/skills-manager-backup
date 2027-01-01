@@ -24,7 +24,7 @@ Read-only compromise assessment of a Linux host. The deliverable is a **verdict 
 
 ## 铁律
 
-1. **生产排查默认只读，优先保持服务可用。** 分开确认取证、封禁、停服、数据变更的授权范围。隔离前说明具体实例及业务影响，不能仅凭相同 JAR 把新实例算入已授权停服范围。用户要求不停服时立即停止后续停机、重启、杀进程和等效断流操作，即便此前授权过隔离。保留已运行实例，已停实例不擅自拉起。发现并行操作或 PID 变化先复核 `pm2 ls`、`ps -p "$pid" -o user,lstart,comm`、`ss -lntp` 和启动日志，不循环强停。分开报告进程在线、端口监听和业务就绪。涉及支付审批时，优先提出经授权的定向限制，禁止绕过审批或风控放行。
+1. **生产排查默认只读，优先保持服务可用。** 分开确认取证、封禁、停服、数据变更的授权范围。隔离前说明具体实例及业务影响，不能仅凭相同 JAR 把新实例算入已授权停服范围。用户要求不停服时立即停止后续停机、重启、杀进程和等效断流操作，即便此前授权过隔离。保留已运行实例，已停实例不擅自拉起。不停服约束延续到后续深入清理。准备可信替代实例与生产切流分开授权，切流前单独确认。归属待核实的业务回调保留原配置与现有限制，说明可能受影响的业务。发现并行操作或 PID 变化先复核 `pm2 ls`、`ps -p "$pid" -o user,lstart,comm`、`ss -lntp` 和启动日志，不循环强停。分开报告进程在线、端口监听和业务就绪。涉及支付审批时，优先提出经授权的定向限制，禁止绕过审批或风控放行。
 2. **Say "未发现入侵" only after the passive checks pass**, and list which checks passed — a bare "没问题" from an intrusion check is worthless to the user.
 3. **先核实临时文件归属。** 与先前采集清单、哈希和审计记录比对，归属不明就保留。文件名、时间窗或关键词未命中均不足以认定为运维残留。
 4. **时间窗纪律：任何 CRITICAL 必须有窗口内的时间戳。** 先用 mtime 筛选普通落地物。若窗内有执行、加载或有效持久化证据，保留关联文件并按事件时间判级，旧 mtime 可被保留或回拨。仅有历史静态命中时才降级——一份 2024 年的扫描残留和今天植入的后门，在 `grep -rl` 眼里长得一模一样。仅有窗外静态特征、没有窗内活动关联的文件只计数、降级为 INFO，不进取证包（否则 400 条上限会被历史垃圾占满，真样本反而漏采）。
@@ -77,7 +77,7 @@ crontab -l; ls -la /var/spool/cron/; find /etc/cron* -newermt '<window start>'
 find /etc/systemd/system -type f
 ```
 
-Correlate every unexplained outbound connection to a pid and a purpose. DB ports (3306), monitoring agents (a known IP:port reporting every few seconds), and CDN/API 443 are normal; say so explicitly instead of leaving them as an unnamed risk.
+把外联对齐到 PID、端点、配置来源和业务用途。常用端口无法证明对端可信。发现恶意程序后，沿绝对路径反查登录脚本与 Bash 补全目录，按 `references/containment-blocking.md` 的登录触发与隔离流程验收，避免只屏蔽 systemd 后遗漏独立启动入口。
 
 ### 5. Web tier (only if the host serves HTTP)
 
@@ -86,14 +86,14 @@ find <webroot> -xdev -type f \( -name '*.jsp' -o -name '*.php' -o -name '*.asp*'
 grep -aiE '\.jsp|cmd=|exec=|jndi:|base64_decode|/actuator|\.\./\.\./' *access*log* | tail -20
 ```
 
-### 5b. 中间件 Web 控制台未授权 = 现成 RCE
+### 5b. 中间件管理面与应用内执行
 
-Flink 8081 / YARN 8088 / Druid 8888 / Nacos 8848 / RabbitMQ 15672 / Elasticsearch 9200 这类管理端一旦没认证，就是「上传即执行」的入口：不需要 webshell、不落 web 访问日志，**痕迹只留在产品自己的作业列表和日志里**，所以常规 webshell 扫描完全看不见。
+对 Flink、YARN、Druid、Nacos、RabbitMQ、Elasticsearch 分别核实可达范围、实际鉴权、可执行操作和审计日志。未认证读取、配置写入、任务提交和代码执行分级报告。Nacos 外联归属按 `references/app-layer-injection.md` 的配置核查流程处理。
 
 ```
 ss -lntp | grep -E ':(8081|8088|8888|8848|9200|15672)\b'
 ss -tnp state established '( sport = :<port> )'
-grep -E -i 'security|ssl|auth|bind-address' <product>/conf/*.{yaml,yml,properties}   # 空 = 无鉴权
+grep -E -i 'security|ssl|auth|bind-address' <product>/conf/*.{yaml,yml,properties}   # 空仅说明抽查文件未命中，继续核对运行时覆盖项和访问控制
 ```
 
 判读要点：**「任务/作业列表里出现大量同名、几秒就结束的条目」是入口证据，不是业务异常。** 当成业务故障去查，会把应急拖成例行排障。Flink 的 jar 载荷解析、回显读取路径和处置顺序见 skill `flink-cdc-ops` 的「一堆同名短命作业」一节。
