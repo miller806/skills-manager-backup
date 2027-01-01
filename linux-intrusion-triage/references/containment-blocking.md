@@ -11,7 +11,7 @@
 
 ## 出站限制的只读验收
 
-先用 `iptables -S OUTPUT` 核实规则顺序、方向、地址例外和匹配范围。使用 net_cls 时，将 `net_cls.classid` 与规则值对齐，读取同目录 `cgroup.procs` 并核对 `/proc/<pid>/cgroup`。在两个带 `date -Is` 的采样点执行 `iptables -nvxL OUTPUT --line-numbers`，确认期间规则未重建或清零。记录同一规则的包数增量，结合 `ss -Hntp` 和独立流日志核对端点。共享规则计数包含重传，不能据此确定具体 PID、目的地址、连接次数或数据外传。前置 DROP 会使后续目的地址规则计数不涨。SYN-SENT 仅说明尝试连接，验收时不要主动连接可疑对端。
+先分别用 `iptables -S OUTPUT` 和 `ip6tables -S OUTPUT` 核实规则顺序、方向、地址例外和匹配范围。使用 v1 net_cls 时，将 `net_cls.classid` 与规则值对齐，读取同目录 `cgroup.procs` 并核对 `/proc/<pid>/cgroup`。独立验收网络分组和冻结状态，两个控制器可以挂在不同层级。用 `grep -hE 'freezer|net_cls|^0::' /proc/$pid/task/*/cgroup | sort | uniq -c` 逐线程对照 `status` 的 Threads，回读冻结完成状态并证明业务 PID 未入组。记录变更前的组路径和规则快照，不为测试解冻。不要把保存防火墙规则等同于重启后进程仍归组，需另外核实创建组、分配成员及加载规则的启动顺序。在两个带 `date -Is` 的采样点执行 `iptables -nvxL OUTPUT --line-numbers`，确认期间规则未重建或清零。记录同一规则的包数增量，结合 `ss -Hntp` 和独立流日志核对端点。共享规则计数包含重传，不能据此确定具体 PID、目的地址、连接次数或数据外传。前置 DROP 会使后续目的地址规则计数不涨。SYN-SENT 仅说明尝试连接，验收时不要主动连接可疑对端。
 
 ## 1. docker 发布端口的规则不能加在 INPUT
 

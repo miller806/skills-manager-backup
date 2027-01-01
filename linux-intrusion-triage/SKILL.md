@@ -108,7 +108,7 @@ A listener on `0.0.0.0:6379` is not an exposed Redis if the cloud security group
 for p in 6379 8848 9000 111; do printf '%-6s ' $p; nc -G 4 -z -v <ip> $p 2>&1 | tail -1; done
 ```
 
-**开测前先验探测器：先对「不存在的 IP」和「真实 IP 的高位随机端口」各打一发。** 客户端挂着 `HTTP_PROXY`/`HTTPS_PROXY` 或 Clash TUN 模式（本机多出 `198.18.0.1` 接口）时，`nc -z` **和 Python `socket.connect`** 对任何地址任何端口都返回成功，结果会是「每个端口全部 OPEN」——这不是暴露面，是代理想当然。对照组命中成功就**别再换客户端重试**，改用不受客户端网络影响的方式：从目标机自身打它的公网 IP（`curl -m4 -w '%{http_code}' http://<自身公网IP>:<port>/`，`000` = 外部不可达；公网 DNAT 在 PREROUTING 按 destination 生效，所以这一发真的走了一遍外部路径），或读目标机 `ss -Htn state established "( sport = :<port> )"` 并发数（0 = 没人连进来）。报告里写明口径；没有验证过的 `nc` 数字不要写进「公网暴露面」。
+**开测前先验探测器：先对「不存在的 IP」和「真实 IP 的高位随机端口」各打一发。** 客户端挂着 `HTTP_PROXY`/`HTTPS_PROXY` 或 Clash TUN 模式（本机多出 `198.18.0.1` 接口）时，`nc -z` **和 Python `socket.connect`** 对任何地址任何端口都返回成功，结果会是「每个端口全部 OPEN」——这不是暴露面，是代理想当然。对照异常时改用获授权的独立外部观测点，结合实际生效的云安全组、路由、流日志和主机规则判断。自身公网地址回访可能走不同路径，HTTP 000 仅表示未取得 HTTP 响应，`ss` 零连接只是采样时刻的状态。缺少外部证据时写「公网可达性未核实」，收紧入口前用历史日志核对低频调用方。
 
 Report both halves: what is listening, and what is actually reachable. The gap between them *is* the answer to "暴露面有多大".
 
@@ -151,7 +151,7 @@ A fingerprint matching a key you hold locally means the entry is **your own oper
 
 ## 疑似内核失陷
 
-发现模块引用与可见性矛盾时，先保全带启动 ID、时区和采集时间的证据，按 `references/benign-vs-malicious-signals.md` 的内核与认证链流程复核。主机内多个视图共享同一内核，需用云端流日志、独立审计或可信环境中的离线副本交叉验证。不得凭主机自检宣布恢复可信。保业务排查期间不强卸模块、不重启试验。重建前从运行进程的 cwd、打开的数据文件、监听与实际连接核对迁移清单，区分本地数据和远端依赖，避免按默认目录漏库。使用可信镜像和制品，在可信环境轮换凭据。
+发现模块引用矛盾、采集工具异常退出或单元已屏蔽但仍有活动时，先保全带启动 ID、时区和采集时间的证据。按 `references/benign-vs-malicious-signals.md` 的跨视图复核流程检查各级 cgroup 和运行、默认两套启动链。不要凭 `ps`、`MainPID=0` 或文件已隔离判定无残留。用户选择先防再入侵、暂缓迁移时，优先核实外部访问边界和定向止血效果，分列已实施、待授权及重启后可能失效的措施。单独确认会影响生产的冻结、断流或重启，阶段选择不能代替具体变更授权。主机内多个视图共享同一内核，需用云端流日志、独立审计或可信环境中的离线副本交叉验证。不得凭主机自检宣布恢复可信。保业务排查期间不强卸模块、不重启试验。重建前从运行进程的 cwd、打开的数据文件、监听与实际连接核对迁移清单，区分本地数据和远端依赖，避免按默认目录漏库。使用可信镜像和制品，在可信环境轮换凭据。
 
 ## systemd 持久化取证与定向止血
 
