@@ -26,10 +26,12 @@ Read-only compromise assessment of a Linux host. The deliverable is a **verdict 
 
 1. **生产排查默认只读，优先保持服务可用。** 分开确认取证、封禁、停服、数据变更的授权范围。隔离前说明具体实例及业务影响，不能仅凭相同 JAR 把新实例算入已授权停服范围。用户要求不停服时立即停止后续停机、重启、杀进程和等效断流操作，即便此前授权过隔离。保留已运行实例，已停实例不擅自拉起。发现并行操作或 PID 变化先复核 `pm2 ls`、`ps -p "$pid" -o user,lstart,comm`、`ss -lntp` 和启动日志，不循环强停。分开报告进程在线、端口监听和业务就绪。涉及支付审批时，优先提出经授权的定向限制，禁止绕过审批或风控放行。
 2. **Say "未发现入侵" only after the passive checks pass**, and list which checks passed — a bare "没问题" from an intrusion check is worthless to the user.
-3. **Before creating any file on the host, check whether it is your own leftover.** Collections run from earlier sessions leave `/tmp/*.sh`, `/tmp/chec*.sh`, `/tmp/m1.sh` etc. Grep them for write/exfil primitives (`curl|wget|nc|base64|chmod|authorized_keys|crontab|> /|useradd`) — empty output means they are triage leftovers, and you must say so rather than reporting them as implants.
-4. **时间窗纪律：任何 CRITICAL 必须有窗口内的时间戳。** 按 mtime 过滤后再判级——一份 2024 年的扫描残留和今天植入的后门，在 `grep -rl` 眼里长得一模一样。窗口外的同特征文件只计数、降级为 INFO，不进取证包（否则 400 条上限会被历史垃圾占满，真样本反而漏采）。
+3. **先核实临时文件归属。** 与先前采集清单、哈希和审计记录比对，归属不明就保留。文件名、时间窗或关键词未命中均不足以认定为运维残留。
+4. **时间窗纪律：任何 CRITICAL 必须有窗口内的时间戳。** 先用 mtime 筛选普通落地物。若窗内有执行、加载或有效持久化证据，保留关联文件并按事件时间判级，旧 mtime 可被保留或回拨。仅有历史静态命中时才降级——一份 2024 年的扫描残留和今天植入的后门，在 `grep -rl` 眼里长得一模一样。仅有窗外静态特征、没有窗内活动关联的文件只计数、降级为 INFO，不进取证包（否则 400 条上限会被历史垃圾占满，真样本反而漏采）。
 5. **区分「探测型载荷」和「执行型代码」，这决定定性。** `oastify/interactsh/burpcollaborator` 命中的文件默认只证明「有人试过」，不证明「进来了」。必须再单独统计 webshell 代码（`Runtime.getRuntime().exec` / `<%@ page` / `eval($_POST`）和反弹 shell（`/dev/tcp/`、`bash -i >&`、`nc -e`）的数量：命中后立即升级调查，先区分日志中的提交文本与实际落地代码。两项都为零仍需排查应用内执行。细节见判读表。
 6. **文件名不是定性依据，`POC-*` / `MARKER_*` / `*-poc` 这类「看起来像测试标记」的名字两头都骗人。** 真实攻击者同样会用这种命名（伪装成别人家的演练来拖延处置），自家演练也会留下真实外联。按载荷所在位置、异常进程及调用链、关联的非预期网络行为和数据访问分别判定。只有提交文本或普通业务外联时不能断言已失陷。报告证据缺口，不自行清理。
+
+7. **先止血再溯源。** 已获止血授权时先保全易失证据、定向遏制、复查业务，再深挖入口。每次续查先回读上一轮控制状态。分别给出主机是否失陷、入口可信度、数据影响和当前风险。只有时间相关时写候选入口，列出缺失的因果证据。新证据改变排序时明确修正旧判断。
 
 ## Procedure
 
@@ -144,14 +146,20 @@ A fingerprint matching a key you hold locally means the entry is **your own oper
 3. **轮询 20s × N 次**，不要一次长 sleep；完成后**逐文件 `scp` 回传**（`report.html`/`report.txt`/`summary.txt` 一次一个），把多个远端路径塞进一个参数会静默失败。
 4. **汇总交给代码**：解析每台 `report.txt` 的 `### SECTION:` 切段，只打印含 ⚠ 的行做横向对比，别用眼睛扫七份报告。
 5. **分层结论**：`已失陷`（有执行回显 / 凭据抓取 / 持久化落地物）> `被探测`（只有上传探测文件、无持久化）> `干净`（无落地物，只有暴露面）。同一批次三种都会同时出现，别因为一台失陷就把整批写成失陷。
-6. **横向必查**：全批次 IP 的常见管理端口外部可达性（§6 的 `nc -G 3 -z -v`），以及同一 IOC 是否出现在多台——同特征多机命中意味着横向移动，攻击窗口要按最早那台算。
+6. **横向必查**：全批次 IP 的常见管理端口外部可达性（§6 的 `nc -G 3 -z -v`），以及同一 IOC 是否出现在多台——同特征多机命中先扩大时间窗，再查源端出站、目标端登录或执行记录，区分横向移动与共用镜像、独立入侵。按实时 CMDB 与 `ansible <group> --list-hosts` 做集合差，逐机标出已核查、未命中指定 IOC、不可达或权限不足，覆盖不全不得报全队干净。
 7. **每份报告的 CRITICAL 先自证一遍「不是我自己」再下判定。** 三个固定自指形态：`tee $OUT/report.txt` 进程、`$OUT.log`（内含脚本自己的 IOC 正则 banner）、父进程是 `containerd-shim` 的 `sh -c` 业务启动脚本。逐条判据、以及「收紧 report 目录不排除历次输出会被当成新载荷」的打包口径见 `references/fleet-multi-host.md` §7。收尾删净 `/tmp/ops-triage-<date>*` 自己的产物，否则下一轮 IOC 扫描会把它们原样报成植入。
+
+## 疑似内核失陷
+
+发现模块引用与可见性矛盾时，先保全带启动 ID、时区和采集时间的证据，按 `references/benign-vs-malicious-signals.md` 的内核与认证链流程复核。主机内多个视图共享同一内核，需用云端流日志、独立审计或可信环境中的离线副本交叉验证。不得凭主机自检宣布恢复可信。保业务排查期间不强卸模块、不重启试验。重建前从运行进程的 cwd、打开的数据文件、监听与实际连接核对迁移清单，区分本地数据和远端依赖，避免按默认目录漏库。使用可信镜像和制品，在可信环境轮换凭据。
 
 ## systemd 持久化取证与定向止血
 
 1. 从 `journalctl --list-boots` 和 `journalctl -b -1 -u <unit>` 对齐重启前后的活动。用 `systemctl show <unit> -p FragmentPath -p ExecStart -p ExecStop -p ExecStopPost -p MainPID -p ControlGroup` 核对目标和停止钩子。对 unit 与可执行文件取 `stat` 的 mtime、ctime、包归属及二进制 SHA-256。比较不同系统组件名称背后的哈希，相同载荷、无包归属及重启循环可相互佐证。ctime 表示 inode 状态变更，单独不能证明初次写入时间。
 2. 经授权停止明确命名的可疑 unit。SSH 等待超时后先从新会话读取 `systemctl show` 和 `systemctl list-jobs`，远端停止任务可能还在运行。若停止挂起，核实当前 PID 的 `/proc/<pid>/exe` 和 `/proc/<pid>/cgroup` 再做定向终止，避免 PID 复用和误伤。只在用户授权处理自启时禁用对应 unit，并回读 `UnitFileState`。
-3. 用 `ActiveState`、`MainPID`、cgroup 成员及 `/proc/<pid>/exe` 验收。同一 PID 在信号发送后仍可读取并指向可疑二进制时，报告该进程仍存活，即使信号返回成功或 `ps` 未显示它。分别报告当前进程、开机自启和业务就绪状态。恢复指定依赖后，以实际监听、就绪接口及业务注册结果界定恢复范围。
+3. 用 `ActiveState`、`MainPID`、cgroup 成员及 `/proc/<pid>/exe` 验收。在已有信号操作后，复核启动时间、`/proc/<pid>/exe`、`status` 中的 State、SigPnd、ShdPnd 和 cgroup。排除 PID 复用、守护程序重拉、D 状态等待和 Z 状态退出未回收，避免仅凭 PID 仍可见推断信号被拦截。分别报告当前进程、开机自启和业务就绪状态。恢复指定依赖后，以实际监听、就绪接口及业务注册结果界定恢复范围。
+
+4. 终止前先读 `/proc/$pid/cgroup` 查看是否已被其他处置人员冻结。按实际挂载点核对 v1 的 `freezer.state`、`tasks`、`cgroup.procs`，或 v2 的 `cgroup.events` 中 `frozen` 与成员列表。冻结仅暂停执行，仍要报告残留 PID，勿为验证解冻。分别回读 `LoadState`、`UnitFileState` 与现存进程，屏蔽单元或去掉执行权限不会终止已运行的映像。出站规则按 `references/containment-blocking.md` 验收。
 
 ## 应用服务入侵检查（主机扫描零命中也要做）
 
@@ -212,7 +220,7 @@ Details and the full table: `references/benign-vs-malicious-signals.md`. The thr
 - **完整性校验只看二进制，别看文档。** `dpkg -V` 对 `/usr/share/doc`、`/usr/share/man`、`/usr/share/locale` 的 md5 差异在裁剪镜像、装了语言包、或者 `gzip` 版本不同的机器上普遍存在，几十行全是噪音。过滤成只留 `/bin/ /sbin/ /lib/ /usr/lib/` 且排除 `doc|man|locale`。
 - **`dpkg -V` 要跑在后台，且必须用 root。** 负载高的机器（load 10+、上千个包）上一次全量校验会超过 SSH 工具的 30~60s 上限，前台跑必超时且丢掉全部输出。写法：`nohup bash -c 'dpkg -V > /tmp/.d.txt 2>&1; echo done >> /tmp/.d.txt' &`，靠文件末尾的 `done` 判完。非 root 跑会多出一批 `??5?????? c /etc/security/limits.conf`、`/etc/at.deny`、`/boot/System.map-*` 以及 `unable to open ... Permission denied` 警告——那是权限不是篡改，必须 `sudo -n dpkg -V` 重跑再下结论（`/usr/local/share/aliyun-assist/*` 这类云助手自带文件即使 root 也会报差异，属正常）。
 - **cron 持久化必查 `/etc/crontab` 的内联行，不能只扫 `/etc/cron.d/`。** 按名字删掉 `/etc/cron.d/` 下几十个文件后，`/etc/crontab` 里那行 `* * * * * root /bin/bash /tmp/xxx.sh` 仍在，即使脚本文件已被删，条目照样每分钟拉起——「已清理」四个字立刻失真，而且条目会指向一个不存在的文件，看起来像无害残留。验收不看文件在不在，看日志：`grep -a 'CRON\[' /var/log/syslog | tail` 列出**实际执行**的命令行，条目来自哪个文件都逃不掉；`grep -ac` 给累计次数，用它算「还剩几小时没清」。
-- **攻击者脚本里出现的凭据一律按已泄露处理，汇报里点名系统和账号。** `/dev/shm/*.py` 这类带 `host/port/user/password/db` 的一次性客户端说明对方已经能连库；只删文件不轮换口令等于没处置。P0 项里单独列「轮换 <系统> <账号>」，不要塞进「清理可疑文件」里一句带过。
+- **可疑脚本里的数据库目标、认证成功、数据落地和外传分别取证。** 账号名只能识别候选目标。实际暴露的凭据列为 P0 轮换项，禁止打印或试用。按 `references/tmp-residue-cleanup.md` §4 交叉核实复制会话和落地文件。
 - **`/var/spool/cron/{crontabs,atjobs,atspool,anacron}` 本身就是目录** —— 扫「cron 里出现目录 = 攻击者 mkdir 手法」时只扫 `crontabs` 子目录，扫整个 `/var/spool/cron` 会把三个系统目录当 CRITICAL。而且这条命中要降 WARN 并写明「cron 会报 NOT A REGULAR FILE 并忽略，未生效」。
 - **`pam_permit.so` 是发行版自带**（`/etc/pam.d/other` 默认就有），不是后门。只认 `pam_exec`/`pam_python`/`pam_script`。
 - **带 JNI 导出符号的 `.so` 是业务自研 SDK，不是库劫持。** 判据一行：`nm -D --defined-only /usr/lib/libxxx.so | grep -c ' Java_[A-Za-z0-9_]*_'` > 3 即业务库（库名带业务前缀、包名如 `com.<brand>.crypto.*`、被 `/proc/<pid>/maps` 正常映射、jar 内加载所以 `grep -rl` 在 bin/conf/script 里查不到引用，都是配套证据）。库劫持的特征是**被别人 dlopen/预加载**（`LD_PRELOAD`、`/etc/ld.so.preload`），不是自己导出几百个 JNI 入口。别把「dpkg 无归属 + 近窗口内变更」直接报成劫持。

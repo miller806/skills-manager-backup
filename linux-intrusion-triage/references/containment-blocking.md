@@ -2,6 +2,10 @@
 
 封 IP / 加 iptables / 改 nginx 之后**必须实测**。规则显示正常而流量照进，是这一阶段最常见的假象，判据全部来自真实探活与计数器。
 
+## 出站限制的只读验收
+
+先用 `iptables -S OUTPUT` 核实规则顺序、方向、地址例外和匹配范围。使用 net_cls 时，将 `net_cls.classid` 与规则值对齐，读取同目录 `cgroup.procs` 并核对 `/proc/<pid>/cgroup`。在两个带 `date -Is` 的采样点执行 `iptables -nvxL OUTPUT --line-numbers`，确认期间规则未重建或清零。记录同一规则的包数增量，结合 `ss -Hntp` 和独立流日志核对端点。共享规则计数包含重传，不能据此确定具体 PID、目的地址、连接次数或数据外传。前置 DROP 会使后续目的地址规则计数不涨。SYN-SENT 仅说明尝试连接，验收时不要主动连接可疑对端。
+
 ## 1. docker 发布端口的规则不能加在 INPUT
 
 `docker -p` 的端口在 `nat PREROUTING` 就被 DNAT 成容器地址，随后走 `FORWARD`（命中 `DOCKER-USER`），**根本不经过 INPUT**。表现特征：

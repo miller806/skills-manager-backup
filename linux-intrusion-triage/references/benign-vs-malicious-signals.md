@@ -26,6 +26,13 @@ A triage verdict hinges on explaining the loudest anomaly. Each row is what the 
 
 App logs that got binary junk interleaved make plain `grep` return `Binary file … matches` with no timestamp — that reads like "the attack stopped". Always `grep -a` / `grep -ac`. And when the log has both `Error while evaluating expression` (just tried) and evidence of actual execution (a live `sh -c` child), report them separately — the first proves attempt, only the second proves execution.
 
+## 内核模块与 SSH 认证链复核
+
+1. 先用 `date -Is`、`uname -r`、`journalctl --list-boots` 确定窗口。分别执行 `journalctl -k -b 0 --no-pager | grep -F -- "$mod"` 和 `journalctl -k -b -1 --no-pager | grep -F -- "$mod"`，按需补查轮转内核日志。区分版本不匹配的失败尝试、签名告警、初始化成功和当前驻留。签名告警或 taint 单独不能证明恶意或成功初始化。最早可见事件只界定日志覆盖内的时间线。
+2. 将 `mod` 设为待核模块名，`dep` 设为被引用模块名。在同一宿主视图重复采样 `grep -Fw -- "$mod" /proc/modules`、`modinfo -n "$mod"`、`ls -ld /sys/module/"$mod" /sys/module/"$dep"/holders/"$mod"` 和 `readlink -e /sys/module/"$dep"/holders/"$mod"`。区分模块自身行和其他模块的引用列。磁盘索引缺失无法证明隐藏。排除权限、容器挂载差异和卸载瞬态后，持续存在的引用、断链与自身行缺失构成强异常。
+3. 用 `journalctl -b -o json --no-pager` 按窗口筛选，在可信端按 `_BOOT_ID`、`UNIT` 和启动事件分组，避免多个单元共用 Description 而误计。核对已隔离 unit 的 ExecStart 和原始副本。仅对副本静态检查 `sha256sum`、`strings -a "$sample" | grep -F -e "$mod" -e init_module -e finit_module`。相同哈希说明内容一致，字符串只支持关联假设。通过 `ausearch -m KERN_MODULE -i` 及同一审计事件的 SYSCALL、PID、exe 和返回值核实加载者。没有关联记录时保留未知，不能凭同时发生的 SSH 或 sudo 会话归因。
+4. 对照保全副本和当前 `/etc/pam.d/sshd` 及其 include 链，查 `pam_exec.so`、`expose_authtok` 和目标程序归属。只记录必要字段，避免输出认证数据。该选项说明辅助程序可能接触认证令牌，是否实际执行、收集或外传分别取证。核对 RPM 系统的 `rpm -V openssh-clients openssh-server pam`，单独的 T 表示时间戳变化。区分 SSH 客户端、服务端与 PAM 配置，已移除的钩子和零条成功密码登录均无法排除历史凭据暴露。
+
 ## Log rotation traps
 
 - `last` reads only the current `/var/log/wtmp`. After rotation it starts at the rotation time and every session looks recent — read `wtmp-<YYYYMMDD>` for the actual window.

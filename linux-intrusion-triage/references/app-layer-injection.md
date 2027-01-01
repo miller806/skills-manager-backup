@@ -29,6 +29,12 @@ tr '\0' '\n' < /proc/"$pid"/environ | grep -E '^pm_(out|err)_log_path='
 3. 分开记录策略提交者和后续触发策略的业务请求。核对业务错误码、审计日志及落库结果。异常日志只覆盖报错请求，不能用其命中数估算成功落库或执行次数。内部 RPC 路径还要经网关映射才能确认公网入口。
 4. 提取请求 ID、租户、CF-Ray、CF-Connecting-IP、X-Forwarded-For、X-Real-IP。核实可信代理是否覆盖客户端传入头，再用 Ray ID、时间和路径与边缘日志核对。多个头相同可能来自同一次复制，仅有应用日志时写「请求头记录的来源」。载荷中的目的地址单列，不把它当作入站 IP。
 
+### CAS / Thymeleaf 入口复核
+
+1. 从首个可信异常向前扩窗，保全 CAS 应用与审计日志、Tomcat access、边缘日志和跨重启的审计记录。按记录内时间筛选，轮转文件名可能跨小时。用 `grep -aEl 'ProcessBuilder|TemplateInputException|Invalid template name|Error resolving template' "$dir"/*.log*` 定位明文文件，压缩轮转另用 `zgrep -lE`。用异常栈版本和启动日志核实当时加载的包，`unzip -Z1 "$war" | grep -E 'WEB-INF/lib/(cas-server-core|thymeleaf-)'` 只能说明候选 WAR 内容。
+2. 按完整审计事件块提取 WHEN、ACTION、CLIENT IP ADDRESS，关联请求 ID 或同一线程的请求起止。不要沿用上一个事件的 IP 或向前取最近时间戳，并发请求会串行混写。确认 access 时间字段表示开始还是结束，再用耗时重建区间。登录流程触发不等于认证成功。
+3. 分开统计原始行、唯一表达式摘要和唯一请求。`ProcessBuilder` 字面量、模板名 `[0]`、HTTP 200、长耗时与文件 ctime 同秒均不足以证明命令返回 0 或确定入口。按审计事件号关联 `EXECVE`、`SYSCALL`、`PATH` 和 JVM 父子进程，查独立 EDR 或代理记录。没有执行审计时注明覆盖缺口，禁止重放载荷。
+
 ## 4. 从源码追到持久化数据
 
 先在项目目录搜索 `saveAndDeployModel|addCategoryDeploy|getByCategory|startProcessInstanceById|@TableName|@TableField|@Document`。用 `unzip -Z1 "$jar"` 定位运行包中的 `BOOT-INF/lib`，通过 `unzip -p "$jar" "$member"` 读取内嵌 JAR，在本地用 `zipfile.ZipFile(io.BytesIO(...))` 检查 Mapper XML、实体注解和服务类。常量命中仅说明符号存在，关键分支用源码及相应版本字节码核对。区分源码映射、部署包确认和生产记录命中。

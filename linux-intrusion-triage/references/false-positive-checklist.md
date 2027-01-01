@@ -14,7 +14,7 @@
 | 8 | `systemd-executor (deleted)` / `python3.12 (deleted)` / `node (deleted)` → 报「已删除仍运行的后门」 | apt 升级替换了二进制，老进程还映射着旧的 | 按 exe 路径分级：`/usr/ /lib/` 下 → benign（仅备查）；`/tmp|/root|/home` 下 → 强特征 |
 | 9 | `bash -c export LANG=...;free;uptime;df` → 报「webshell 触发 shell -c」 | FinalShell / 宝塔等面板的监控采集，父进程是该用户的 `sshd` | 看 `echo finalshell_separator` 之类标记 + 父进程是 sshd + 该用户有在线会话；报 WARN 要求人工确认，不算 CRITICAL |
 | 10 | 采集脚本自身 + `report.txt` + `tee` 落盘的 `/tmp/console.txt` 命中 OOB 正则 | 报告中含 `### SECTION:` 和 IOC 正则原文 | 内容扫描统一走一个 `cscan()`/`ioc_scan()`，排除 `$SELF_PATH`、`$OUT/`、以及首 4KB 含 `### SECTION:` 的文件 |
-| 11 | 2024 年的 OAST 载荷被算成今天的 CRITICAL | 按内容 `grep -rl` 不看时间 | 加 `-newermt "$SINCE"` 判窗口；窗外降 INFO 只计数，且不进取证包 |
+| 11 | 2024 年的 OAST 载荷被算成今天的 CRITICAL | 按内容 `grep -rl` 不看时间 | 用 `-newermt "$SINCE"` 初筛，按主文时间窗规则核对是否有窗内执行或持久化关联，再决定降级与取证范围 |
 | 12 | `authorized_keys` 里出现不认识的 key → 直接判后门 | 可能是离职同事、客户运维、云厂商 | 一律 `[REVIEW]` 人工确认；用 `ssh-keygen -lf` 取指纹，与登录日志里的 `Accepted ... SHA256:xxx` 对照 —— 每次登录都用它，说明是「已知在用」不是「静默植入」 |
 | 13 | `/tmp/positions.yaml`、`/tmp/<app>/positions.yaml` 出现在窗口内 → 报「攻击者投放的清单」 | logrotate / filebeat 的状态文件，每次跑都重写 | `head -c 200` 看到 `positions:` + 一堆 `/opt/app/log/...: "<offset>"` 即 logrotate/filebeat 状态；看首行 key 判断是哪个工具 |
 | 14 | `/tmp/notice*.png` 是 1x1 PNG、或 `*.jsp.png`/`*.php.png` 双后缀 → 报「webshell 上传」 | 上传接口的探测载荷：`.jsp.png` 是绕过后缀校验的试探，1x1 是探测响应 | `file -b` 得 `PNG image data, 1 x 1` + 大小几十字节 = 探测，不是执行型代码；按铁律 5 归入「被探测」 |
