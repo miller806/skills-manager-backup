@@ -147,6 +147,12 @@ A fingerprint matching a key you hold locally means the entry is **your own oper
 6. **横向必查**：全批次 IP 的常见管理端口外部可达性（§6 的 `nc -G 3 -z -v`），以及同一 IOC 是否出现在多台——同特征多机命中意味着横向移动，攻击窗口要按最早那台算。
 7. **每份报告的 CRITICAL 先自证一遍「不是我自己」再下判定。** 三个固定自指形态：`tee $OUT/report.txt` 进程、`$OUT.log`（内含脚本自己的 IOC 正则 banner）、父进程是 `containerd-shim` 的 `sh -c` 业务启动脚本。逐条判据、以及「收紧 report 目录不排除历次输出会被当成新载荷」的打包口径见 `references/fleet-multi-host.md` §7。收尾删净 `/tmp/ops-triage-<date>*` 自己的产物，否则下一轮 IOC 扫描会把它们原样报成植入。
 
+## systemd 持久化取证与定向止血
+
+1. 从 `journalctl --list-boots` 和 `journalctl -b -1 -u <unit>` 对齐重启前后的活动。用 `systemctl show <unit> -p FragmentPath -p ExecStart -p ExecStop -p ExecStopPost -p MainPID -p ControlGroup` 核对目标和停止钩子。对 unit 与可执行文件取 `stat` 的 mtime、ctime、包归属及二进制 SHA-256。比较不同系统组件名称背后的哈希，相同载荷、无包归属及重启循环可相互佐证。ctime 表示 inode 状态变更，单独不能证明初次写入时间。
+2. 经授权停止明确命名的可疑 unit。SSH 等待超时后先从新会话读取 `systemctl show` 和 `systemctl list-jobs`，远端停止任务可能还在运行。若停止挂起，核实当前 PID 的 `/proc/<pid>/exe` 和 `/proc/<pid>/cgroup` 再做定向终止，避免 PID 复用和误伤。只在用户授权处理自启时禁用对应 unit，并回读 `UnitFileState`。
+3. 用 `ActiveState`、`MainPID`、cgroup 成员及 `/proc/<pid>/exe` 验收。同一 PID 在信号发送后仍可读取并指向可疑二进制时，报告该进程仍存活，即使信号返回成功或 `ps` 未显示它。分别报告当前进程、开机自启和业务就绪状态。恢复指定依赖后，以实际监听、就绪接口及业务注册结果界定恢复范围。
+
 ## 应用服务入侵检查（主机扫描零命中也要做）
 
 收尾前按服务、端口和时间窗核对应用异常日志、访问日志与进程树。主机扫描可能漏掉由业务数据触发的执行。只抽查日志尾部时写明覆盖范围。区分请求尝试、表达式求值、命令执行、文件读取和数据外传，逐项标注证据。用户问「执行了哪些命令」时，先列有进程或审计证据的动作，再列仅出现在请求或异常日志中的动作。按请求追踪 ID 去重，命中行数只算日志行，读取上限只算参数，分别核实实际执行次数与传输字节数。用户问查哪些表时，先核对业务源码、部署包与实际库结构，再按优先级给出表、字段、关联键及只读查询，明确哪些实际执行过。用户准备清除业务数据时，先交付候选记录、关联实例、禁用和删除的业务副作用及恢复范围。只读核查阶段不改数据，不向可疑接收端发起连接，避免污染出站证据。Java 线程阻塞、入口归因和持久化规则回溯见 `references/app-layer-injection.md`。
@@ -180,7 +186,7 @@ Details and the full table: `references/benign-vs-malicious-signals.md`. The thr
 
 ## 处置阶段（用户明确说「清掉」之后才进入）
 
-排查阶段只读（铁律 1）。进入这一段前先问一句「这台机上现在还有没有正在进行的测试/演练」——**不要用文件名自己回答这个问题**（铁律 6）。
+排查阶段只读（铁律 1）。具备明确止血授权且能用运行态证据锁定目标时，先执行定向止血。只有目标归属仍取决于是否为演练时才确认演练范围，依据可执行路径、服务归属和时间线判断。止血、取消自启、删除样本和恢复业务按各自授权执行。
 
 顺序固定，前一步不做完不进下一步：
 
